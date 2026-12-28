@@ -362,6 +362,32 @@ body {
   min-width: 0;
 }
 
+.sentence-span {
+  border-radius: 5px;
+  transition: background-color 0.2s ease;
+}
+
+.sentence-span.active {
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  background: var(--primary);
+  border-radius: 1px;
+  animation: streamBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes streamBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
 .btn-speaker {
   flex-shrink: 0;
   width: 34px;
@@ -414,69 +440,19 @@ body {
   color: var(--muted);
 }
 
-.link-trace {
-  background: none;
-  border: none;
-  color: var(--primary);
-  font-weight: 700;
-  cursor: pointer;
-  padding: 4px 0;
-  min-height: 28px;
-  font-size: 0.76rem;
-}
-
-/* Trace panel */
-.trace-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 12px;
-  box-shadow: var(--shadow-sm);
-}
-.trace-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-.trace-header h3 {
-  margin: 0;
-  font-size: 0.96rem;
-}
-.trace-id {
+.location-accuracy {
   font-size: 0.72rem;
-  color: var(--muted);
-  word-break: break-all;
-  margin: 6px 0 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
 }
-.trace-steps {
-  display: grid;
-  gap: 8px;
+.location-accuracy.good {
+  background: #dcfce7;
+  color: #166534;
 }
-.trace-step {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 10px;
-  font-size: 0.84rem;
-}
-.trace-step.has-error {
-  border-color: #fecaca;
-  background: #fef2f2;
-}
-.trace-step-top {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-.trace-model {
-  color: var(--muted);
-  font-size: 0.76rem;
-  word-break: break-word;
-}
-.trace-error {
-  color: var(--danger);
-  margin-top: 4px;
-  font-size: 0.76rem;
+.location-accuracy.low {
+  background: #fef3c7;
+  color: #92400e;
 }
 
 /* Fixed bottom voice dock */

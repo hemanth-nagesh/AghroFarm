@@ -1,6 +1,8 @@
 import React from "react";
 
-export default function Chat({ messages, loading, playingId, onToggleSpeak }) {
+export default function Chat({ messages, loading, playingId, activeSentence, onToggleSpeak }) {
+  const hasStreamingBubble = messages.some((m) => m.role === "assistant" && m.streaming);
+
   if (messages.length === 0 && !loading) {
     return (
       <div className="chat-empty">
@@ -27,56 +29,97 @@ export default function Chat({ messages, loading, playingId, onToggleSpeak }) {
     <div className="chat-list">
       {messages.map((m, idx) => {
         const isPlaying = m.id != null && playingId === m.id;
+        const activeSeq =
+          isPlaying && activeSentence && activeSentence.msgId === m.id
+            ? activeSentence.seq
+            : null;
+        const showSyncedSentences =
+          isPlaying && activeSeq != null && Array.isArray(m.sentences) && m.sentences.length > 0;
+        const waitingForFirstToken = m.role === "assistant" && m.streaming && !m.text;
+
         return (
           <div key={m.id || idx} className={`msg ${m.role}`}>
-            <div className="msg-bubble">
+            <div className={`msg-bubble${waitingForFirstToken ? " loading" : ""}`}>
               {m.photoUrl && (
                 <img src={m.photoUrl} alt="పంట ఫోటో" className="msg-photo" />
               )}
               {m.role === "assistant" ? (
-                <div className="msg-content-row">
-                  <p>{m.text}</p>
-                  <button
-                    type="button"
-                    className={`btn-speaker ${isPlaying ? "playing" : ""}`}
-                    onClick={() => onToggleSpeak?.(m)}
-                    aria-label={isPlaying ? "చదవడం ఆపండి" : "వినండి"}
-                    aria-pressed={isPlaying}
-                    title={isPlaying ? "ఆపండి" : "వినండి"}
-                  >
-                    {isPlaying ? (
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" />
-                        <path className="wave wave-1" d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                        <path className="wave wave-2" d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                      </svg>
-                    ) : (
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                      </svg>
-                    )}
-                  </button>
-                </div>
+                waitingForFirstToken ? (
+                  <>
+                    <span className="typing-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    <span>{m.statusText || "ఆలోచిస్తోంది..."}</span>
+                  </>
+                ) : (
+                  <div className="msg-content-row">
+                    <p>
+                      {showSyncedSentences
+                        ? (() => {
+                            const lastSent = m.sentences[m.sentences.length - 1];
+                            const lastIdx =
+                              lastSent && m.text ? m.text.lastIndexOf(lastSent.text) : -1;
+                            const endOffset = lastIdx >= 0 ? lastIdx + lastSent.text.length : -1;
+                            const remainder =
+                              endOffset >= 0 && endOffset < (m.text || "").length
+                                ? m.text.slice(endOffset).trimStart()
+                                : "";
+                            return (
+                              <>
+                                {m.sentences.map((s, sIdx) => (
+                                  <React.Fragment key={s.seq}>
+                                    {sIdx > 0 ? " " : null}
+                                    <span
+                                      className={`sentence-span${
+                                        s.seq === activeSeq ? " active" : ""
+                                      }`}
+                                    >
+                                      {s.text}
+                                    </span>
+                                  </React.Fragment>
+                                ))}
+                                {remainder ? ` ${remainder}` : null}
+                              </>
+                            );
+                          })()
+                        : m.text}
+                      {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
+                    </p>
+                    <button
+                      type="button"
+                      className={`btn-speaker ${isPlaying ? "playing" : ""}`}
+                      onClick={() => onToggleSpeak?.(m)}
+                      disabled={Boolean(m.streaming && !isPlaying)}
+                      aria-label={isPlaying ? "చదవడం ఆపండి" : "వినండి"}
+                      aria-pressed={isPlaying}
+                      title={isPlaying ? "ఆపండి" : "వినండి"}
+                    >
+                      {isPlaying ? (
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" />
+                          <path className="wave wave-1" d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                          <path className="wave wave-2" d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                        </svg>
+                      )}
+                    </button>
+                  </div>
+                )
               ) : (
                 <p>{m.text}</p>
-              )}
-              {m.agents && m.agents.length > 0 && (
-                <div className="msg-meta">
-                  <span>ఏజెంట్లు: {m.agents.join(" → ")}</span>
-                  {m.onViewTrace && (
-                    <button type="button" className="link-trace" onClick={m.onViewTrace}>
-                      ట్రేస్ చూడండి
-                    </button>
-                  )}
-                </div>
               )}
             </div>
           </div>
         );
       })}
-      {loading && (
+      {loading && !hasStreamingBubble && (
         <div className="msg assistant">
           <div className="msg-bubble loading">
             <span className="typing-dots" aria-hidden="true">

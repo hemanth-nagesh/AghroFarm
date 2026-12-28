@@ -19,6 +19,7 @@ class KisanState(TypedDict, total=False):
     photo_bytes: Optional[bytes]
     photo_mime: Optional[str]
     profile: dict[str, Any]
+    history: list[dict[str, str]]  # up to 3 recent {"human": ..., "ai": ...} pairs
 
     # Router output
     intents: list[str]  # subset of ["weather", "fertilizer", "crop", "doctor", "general"]
@@ -28,10 +29,13 @@ class KisanState(TypedDict, total=False):
     extracted_acres: Optional[float]
     extracted_village: Optional[str]
     extracted_district: Optional[str]
+    extracted_location_query: Optional[str]
     extracted_soil: Optional[str]
     extracted_water: Optional[str]
     extracted_season: Optional[str]
-    timeframe: Optional[str]  # "today" | "tomorrow" | "5day"
+    timeframe: Optional[str]  # "today" | "tomorrow" | "day_after_tomorrow" | "multi_day" | "week" | "specific_day"
+    num_days: Optional[int]
+    target_date: Optional[str]
 
     # Follow-up short-circuit
     followup_question_te: Optional[str]

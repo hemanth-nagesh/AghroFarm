@@ -38,6 +38,7 @@ async def doctor_node(state: KisanState) -> dict[str, Any]:
     crop = state.get("extracted_crop") or profile.get("crop") or "unknown"
 
     settings = get_settings()
+    vision_model = (settings.GEMINI_VISION_MODEL or settings.GEMINI_MODEL or "gemini").strip()
     error_msg: Optional[str] = None
     result: Optional[dict[str, Any]] = None
 
@@ -65,6 +66,7 @@ async def doctor_node(state: KisanState) -> dict[str, Any]:
             raw = await llm(
                 [prompt, image_part(photo_bytes, mime_type=photo_mime)],
                 schema=DoctorDiagnosis,
+                model=vision_model,
             )
             parsed = DoctorDiagnosis.model_validate(json.loads(raw))
             result = {"ok": True, **parsed.model_dump()}
@@ -75,7 +77,7 @@ async def doctor_node(state: KisanState) -> dict[str, Any]:
 
     latency = int((time.perf_counter() - t0) * 1000)
     traces.append(
-        {"step": "doctor", "model": settings.GEMINI_MODEL or "gemini", "latency_ms": latency, "error": error_msg}
+        {"step": "doctor", "model": vision_model, "latency_ms": latency, "error": error_msg}
     )
     agents_run.append("doctor")
 

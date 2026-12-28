@@ -9,8 +9,16 @@ services:
         sync: false
       - key: GEMINI_MODEL
         sync: false
+      - key: GEMINI_ROUTER_MODEL
+        sync: false
+      - key: GEMINI_WRITER_MODEL
+        sync: false
+      - key: GEMINI_VISION_MODEL
+        sync: false
       - key: GEMINI_EMBED_MODEL
         sync: false
+      - key: WEATHER_PROVIDER
+        value: openmeteo_primary
       - key: GNANI_API_KEY
         sync: false
       - key: GNANI_STT_MODEL
@@ -20,7 +28,9 @@ services:
       - key: GNANI_TTS_VOICE
         sync: false
       - key: GNANI_TTS_CONTAINER
-        value: wav
+        value: mp3
+      - key: GNANI_TTS_SAMPLE_RATE
+        value: "24000"
       - key: OPENWEATHERMAP_API_KEY
         sync: false
       - key: TAVILY_API_KEY

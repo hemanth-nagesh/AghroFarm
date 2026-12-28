@@ -240,6 +240,34 @@ async def create_request(
     return str(rid)
 
 
+async def get_recent_conversation(session_id: str, *, limit: int = 3) -> list[dict[str, str]]:
+    """Return up to `limit` (max 3) recent (human, ai) message pairs in chronological order."""
+    pool = get_pool()
+    capped = max(0, min(int(limit), 3))
+    if pool is None or capped == 0:
+        return []
+    sid = uuid.UUID(session_id)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT transcript, answer
+            FROM requests
+            WHERE session_id = $1
+              AND COALESCE(BTRIM(transcript), '') <> ''
+              AND COALESCE(BTRIM(answer), '') <> ''
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            sid,
+            capped,
+        )
+    pairs = [
+        {"human": str(r["transcript"]).strip(), "ai": str(r["answer"]).strip()}
+        for r in reversed(rows)
+    ]
+    return pairs[-capped:]
+
+
 async def insert_trace_logs(request_id: str, traces: list[dict[str, Any]]) -> None:
     pool = get_pool()
     if pool is None or not traces:

@@ -69,7 +69,7 @@ async def crop_node(state: KisanState) -> dict[str, Any]:
         # Use Tavily ONLY when doc_chunks returned nothing
         if not docs and settings.TAVILY_API_KEY:
             try:
-                search_q = f"suitable crops {district or 'Andhra Pradesh Telangana'} {season} {soil or ''} soil university advisory"
+                search_q = f"suitable crops {district or 'Karnataka'} {season} {soil or ''} soil university advisory"
                 web_hits = await web_search(search_q, max_results=3)
             except Exception as tav_exc:
                 errors.append(f"crop_tavily: {tav_exc}")
@@ -77,7 +77,7 @@ async def crop_node(state: KisanState) -> dict[str, Any]:
         # Rank up to 3 crops with Gemini if configured and we have any grounding context
         if settings.GEMINI_API_KEY and settings.GEMINI_MODEL and (rules or docs or web_hits):
             prompt = (
-                "You are an agricultural crop advisor for Telugu-speaking farmers in Andhra Pradesh & Telangana.\n"
+                "You are an agricultural crop advisor for Telugu-speaking farmers in Karnataka.\n"
                 "Recommend up to 3 best-suited crops ONLY from the provided rules, advisory docs, or web snippets.\n"
                 "Give a brief practical reason and exact source_url for each.\n\n"
                 f"Farmer question: {transcript}\n"

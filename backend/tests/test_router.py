@@ -1,8 +1,10 @@
 """Unit tests for Telugu keyword router across 50 representative farmer sentences."""
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
-from app.agents.router import route_by_rules
+from app.agents.router import route_by_rules, router_node
 
 CASES_50 = [
     # Weather (12)
@@ -82,3 +84,35 @@ def test_router_extracts_crop_stage_acres():
     assert res2["crop"] == "cotton"
     assert res2["stage"] == "flowering"
     assert res2["acres"] == 3.5
+
+
+def test_router_rules_week_and_day_after_tomorrow():
+    w = route_by_rules("ఈ వారం వాతావరణం ఎలా ఉంటుంది?")
+    assert w["timeframe"] == "week"
+    assert w["num_days"] == 7
+
+    d = route_by_rules("ఎల్లుండి వర్షం పడుతుందా?")
+    assert d["timeframe"] == "day_after_tomorrow"
+
+
+@pytest.mark.asyncio
+async def test_router_node_calls_llm_dynamically_even_with_keywords():
+    fake_llm_json = (
+        '{"intents": ["weather"], "location_query": "Mysuru", "village": "Mysuru", '
+        '"district": "Mysuru", "timeframe": "week", "num_days": 7}'
+    )
+    mock_llm = AsyncMock(return_value=fake_llm_json)
+    with (
+        patch("app.agents.router.llm", new=mock_llm),
+        patch("app.agents.router.get_settings") as mock_settings,
+    ):
+        mock_settings.return_value.GEMINI_API_KEY = "test-key"
+        mock_settings.return_value.GEMINI_MODEL = "gemma-4-31b-it"
+        out = await router_node(
+            {"transcript": "మైసూరులో ఈ వారం వర్షం పడుతుందా?", "agents_run": [], "traces": []}
+        )
+    mock_llm.assert_awaited_once()
+    assert out["router_source"] == "gemini"
+    assert out["extracted_location_query"] == "Mysuru"
+    assert out["timeframe"] == "week"
+    assert out["num_days"] == 7

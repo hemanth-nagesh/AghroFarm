@@ -40,13 +40,19 @@ REQUIRED_KEYS = (
 class Settings(BaseModel):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = ""
+    GEMINI_ROUTER_MODEL: str = ""
+    GEMINI_WRITER_MODEL: str = ""
+    GEMINI_VISION_MODEL: str = ""
     GEMINI_EMBED_MODEL: str = ""
     GNANI_API_KEY: str = ""
     GNANI_STT_MODEL: str = "prisma-v3.0"
     GNANI_TTS_MODEL: str = "timbre-v3.0"
     GNANI_TTS_VOICE: str = ""
-    GNANI_TTS_CONTAINER: str = "wav"
+    GNANI_TTS_CONTAINER: str = "mp3"
+    GNANI_TTS_SAMPLE_RATE: int = 24000
     OPENWEATHERMAP_API_KEY: str = ""
+    WEATHER_PROVIDER: str = "openmeteo_primary"
+    WEATHER_CACHE_TTL_SECONDS: int = 1800
     TAVILY_API_KEY: str = ""
     DATABASE_URL: str = ""
     SUPABASE_URL: str = ""
@@ -67,13 +73,19 @@ class Settings(BaseModel):
         values = {
             "GEMINI_API_KEY": os.getenv("GEMINI_API_KEY", "").strip(),
             "GEMINI_MODEL": os.getenv("GEMINI_MODEL", "").strip(),
+            "GEMINI_ROUTER_MODEL": os.getenv("GEMINI_ROUTER_MODEL", "").strip(),
+            "GEMINI_WRITER_MODEL": os.getenv("GEMINI_WRITER_MODEL", "").strip(),
+            "GEMINI_VISION_MODEL": os.getenv("GEMINI_VISION_MODEL", "").strip(),
             "GEMINI_EMBED_MODEL": os.getenv("GEMINI_EMBED_MODEL", "").strip(),
             "GNANI_API_KEY": os.getenv("GNANI_API_KEY", "").strip(),
             "GNANI_STT_MODEL": os.getenv("GNANI_STT_MODEL", "prisma-v3.0").strip() or "prisma-v3.0",
             "GNANI_TTS_MODEL": os.getenv("GNANI_TTS_MODEL", "timbre-v3.0").strip() or "timbre-v3.0",
             "GNANI_TTS_VOICE": os.getenv("GNANI_TTS_VOICE", "").strip(),
-            "GNANI_TTS_CONTAINER": os.getenv("GNANI_TTS_CONTAINER", "wav").strip() or "wav",
+            "GNANI_TTS_CONTAINER": (os.getenv("GNANI_TTS_CONTAINER", "mp3").strip() or "mp3").lower(),
+            "GNANI_TTS_SAMPLE_RATE": int(os.getenv("GNANI_TTS_SAMPLE_RATE", "24000").strip() or "24000"),
             "OPENWEATHERMAP_API_KEY": os.getenv("OPENWEATHERMAP_API_KEY", "").strip(),
+            "WEATHER_PROVIDER": (os.getenv("WEATHER_PROVIDER", "openmeteo_primary").strip() or "openmeteo_primary").lower(),
+            "WEATHER_CACHE_TTL_SECONDS": int(os.getenv("WEATHER_CACHE_TTL_SECONDS", "1800").strip() or "1800"),
             "TAVILY_API_KEY": os.getenv("TAVILY_API_KEY", "").strip(),
             "DATABASE_URL": os.getenv("DATABASE_URL", "").strip(),
             "SUPABASE_URL": os.getenv("SUPABASE_URL", "").strip(),

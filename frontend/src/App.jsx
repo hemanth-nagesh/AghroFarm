@@ -3,7 +3,12 @@ import Chat from "./components/Chat.jsx";
 import LocationPicker from "./components/LocationPicker.jsx";
 import PhotoInput from "./components/PhotoInput.jsx";
 import Recorder from "./components/Recorder.jsx";
-import TracePanel from "./components/TracePanel.jsx";
+import { StreamingMp3Player, consumeSseStream } from "./utils/streamingAudio.js";
+
+const STAGE_LABELS_TE = {
+  transcribing: "మాటలను రాస్తోంది...",
+  thinking: "సమాధానం సిద్ధం చేస్తోంది...",
+};
 
 function getOrCreateSessionId() {
   const key = "kisan_voice_session_id";
@@ -15,14 +20,6 @@ function getOrCreateSessionId() {
   return id;
 }
 
-function base64ToObjectUrl(b64, contentType) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const blob = new Blob([bytes], { type: contentType || "audio/wav" });
-  return URL.createObjectURL(blob);
-}
-
 export default function App() {
   const [sessionId] = useState(getOrCreateSessionId);
   const [profile, setProfile] = useState({});
@@ -30,7 +27,6 @@ export default function App() {
   const [photo, setPhoto] = useState(null);
   const [photoPreview, setPhotoPreview] = useState("");
   const [loading, setLoading] = useState(false);
-  const [activeTrace, setActiveTrace] = useState(null);
   const [health, setHealth] = useState(null);
   const [recording, setRecording] = useState(false);
   const [recordError, setRecordError] = useState("");
@@ -38,6 +34,8 @@ export default function App() {
   const mainRef = useRef(null);
   const objectUrlsRef = useRef(new Set());
   const audioRef = useRef(null);
+  const mp3PlayerRef = useRef(null);
+  const streamAbortRef = useRef(null);
   const msgIdRef = useRef(0);
 
   const nextMsgId = () => {
@@ -46,6 +44,9 @@ export default function App() {
   };
 
   const stopPlayback = () => {
+    if (mp3PlayerRef.current) {
+      mp3PlayerRef.current.stop();
+    }
     const audio = audioRef.current;
     if (audio) {
       audio.onended = null;
@@ -112,6 +113,10 @@ export default function App() {
 
   const handleRecordingChange = (isRec) => {
     if (isRec) {
+      if (streamAbortRef.current) {
+        streamAbortRef.current.abort();
+        streamAbortRef.current = null;
+      }
       stopPlayback();
       if (!audioRef.current) {
         audioRef.current = new Audio();
@@ -149,12 +154,20 @@ export default function App() {
     if (el) {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
-  }, [messages, loading, activeTrace]);
+  }, [messages, loading]);
 
   useEffect(() => {
     const urls = objectUrlsRef.current;
     return () => {
+      if (streamAbortRef.current) {
+        streamAbortRef.current.abort();
+        streamAbortRef.current = null;
+      }
       stopPlayback();
+      if (mp3PlayerRef.current) {
+        mp3PlayerRef.current.dispose();
+        mp3PlayerRef.current = null;
+      }
       urls.forEach((url) => URL.revokeObjectURL(url));
       urls.clear();
     };
@@ -195,17 +208,44 @@ export default function App() {
     setLoading(true);
     setRecordError("");
     stopPlayback();
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+    }
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+
     if (!audioRef.current) {
       audioRef.current = new Audio();
     }
+    if (!mp3PlayerRef.current) {
+      mp3PlayerRef.current = new StreamingMp3Player();
+    }
+    const mp3Player = mp3PlayerRef.current;
+    const userMsgId = nextMsgId();
+    const assistantMsgId = nextMsgId();
+
+    mp3Player.reset({
+      onPlayStart: () => setPlayingId(assistantMsgId),
+      onComplete: () => setPlayingId((curr) => (curr === assistantMsgId ? null : curr)),
+    });
+
     const userLabel = audioBlob
       ? photo
         ? "వాయిస్ + పంట ఫోటో..."
         : "వాయిస్ ప్రశ్న..."
       : "పంట ఫోటో...";
+
     setMessages((prev) => [
       ...prev,
-      { id: nextMsgId(), role: "user", text: userLabel, photoUrl: photoPreview || null },
+      { id: userMsgId, role: "user", text: userLabel, photoUrl: photoPreview || null },
+      {
+        id: assistantMsgId,
+        role: "assistant",
+        text: "",
+        streaming: true,
+        statusText: audioBlob ? STAGE_LABELS_TE.transcribing : STAGE_LABELS_TE.thinking,
+        audioUrl: null,
+      },
     ]);
 
     const form = new FormData();
@@ -221,56 +261,111 @@ export default function App() {
     setPhoto(null);
     setPhotoPreview("");
 
+    const updateAssistant = (updater) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantMsgId ? updater(m) : m))
+      );
+    };
+
     try {
-      const r = await fetch("/api/ask", { method: "POST", body: form });
-      const data = await r.json();
-      if (!r.ok) {
-        throw new Error(data.detail || "సర్వర్‌లో లోపం జరిగింది.");
+      const r = await fetch("/api/ask/fast", {
+        method: "POST",
+        body: form,
+        signal: abortController.signal,
+      });
+      if (!r.ok || !r.body) {
+        let errDetail = "సర్వర్‌లో లోపం జరిగింది.";
+        try {
+          const errJson = await r.json();
+          if (errJson?.detail) errDetail = errJson.detail;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new Error(errDetail);
       }
 
-      // Replace placeholder user bubble with actual STT transcript when available
-      if (audioBlob && data.transcript) {
-        setMessages((prev) => {
-          const copy = [...prev];
-          for (let i = copy.length - 1; i >= 0; i--) {
-            if (copy[i].role === "user") {
-              copy[i] = { ...copy[i], text: data.transcript };
-              break;
+      let gotAudioChunk = false;
+      let finalAnswer = "";
+
+      await consumeSseStream(r, (event) => {
+        switch (event.type) {
+          case "transcript": {
+            if (event.transcript) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === userMsgId ? { ...m, text: event.transcript } : m))
+              );
             }
+            break;
           }
-          return copy;
-        });
+          case "status": {
+            const label = STAGE_LABELS_TE[event.stage] || "ఆలోచిస్తోంది...";
+            updateAssistant((m) => ({ ...m, statusText: label }));
+            break;
+          }
+          case "answer": {
+            // Show clean display_te immediately while MP3 SSE streams!
+            finalAnswer = event.answer || "";
+            updateAssistant((m) => ({
+              ...m,
+              text: finalAnswer || "సమాధానం రాలేదు.",
+              streaming: false,
+              statusText: "",
+            }));
+            break;
+          }
+          case "audio_chunk": {
+            if (event.mp3_base64) {
+              if (mp3Player.enqueueBase64(event.mp3_base64)) {
+                gotAudioChunk = true;
+              }
+            }
+            break;
+          }
+          case "done": {
+            finalAnswer = event.answer || finalAnswer;
+            if (event.transcript) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === userMsgId ? { ...m, text: event.transcript } : m))
+              );
+            }
+            const replayBlob = gotAudioChunk ? mp3Player.buildReplayBlob() : null;
+            const replayUrl = replayBlob ? createTrackedObjectUrl(replayBlob) : null;
+            updateAssistant((m) => ({
+              ...m,
+              text: finalAnswer || m.text || "సమాధానం రాలేదు.",
+              streaming: false,
+              statusText: "",
+              audioUrl: replayUrl,
+            }));
+            break;
+          }
+          default:
+            break;
+        }
+      });
+
+      if (gotAudioChunk) {
+        mp3Player.markStreamEnded();
+      } else if (finalAnswer) {
+        speakWithSynthesis(assistantMsgId, finalAnswer);
       }
-
-      const audioUrl = data.audio_base64
-        ? base64ToObjectUrl(data.audio_base64, data.audio_content_type)
-        : null;
-      if (audioUrl) {
-        objectUrlsRef.current.add(audioUrl);
-      }
-
-      const traceObj = { request_id: data.request_id, steps: data.traces || [] };
-
-      const assistantMsg = {
-        id: nextMsgId(),
-        role: "assistant",
-        text: data.answer || "సమాధానం రాలేదు.",
-        audioUrl,
-        agents: data.agents || [],
-        onViewTrace: () => setActiveTrace(traceObj),
-      };
-
-      setMessages((prev) => [...prev, assistantMsg]);
-      playMessage(assistantMsg);
     } catch (err) {
-      const errorMsg = {
-        id: nextMsgId(),
-        role: "assistant",
-        text: err.message || "నెట్‌వర్క్ లోపం. దయచేసి మళ్లీ ప్రయత్నించండి.",
-      };
-      setMessages((prev) => [...prev, errorMsg]);
-      playMessage(errorMsg);
+      if (err?.name === "AbortError") {
+        updateAssistant((m) => ({ ...m, streaming: false, statusText: "" }));
+        return;
+      }
+      const errText = err.message || "నెట్‌వర్క్ లోపం. దయచేసి మళ్లీ ప్రయత్నించండి.";
+      updateAssistant((m) => ({
+        ...m,
+        text: m.text || errText,
+        streaming: false,
+        statusText: "",
+      }));
+      speakWithSynthesis(assistantMsgId, errText);
     } finally {
+      if (streamAbortRef.current === abortController) {
+        streamAbortRef.current = null;
+      }
       setLoading(false);
     }
   };
@@ -300,7 +395,6 @@ export default function App() {
           playingId={playingId}
           onToggleSpeak={(msg) => playMessage(msg, { toggle: true })}
         />
-        <TracePanel trace={activeTrace} onClose={() => setActiveTrace(null)} />
       </main>
 
       <footer className="bottom-dock">
