@@ -1,0 +1,10 @@
+crop,district,season,soil,water_need,notes,source_url
+paddy,Guntur,kharif,clay,high,Suitable where canal or borewell irrigation is assured.,https://angrau.ac.in/
+cotton,Guntur,kharif,black,medium,Performs well in deep black cotton soils with good drainage.,https://angrau.ac.in/
+chilli,Guntur,kharif,black,medium,Major commercial crop in Guntur district with proper pest monitoring.,https://angrau.ac.in/
+cotton,Warangal,kharif,black,medium,Widely grown rainfed/irrigated kharif crop on black soils.,https://pjtsau.edu.in/
+paddy,Warangal,kharif,loam,high,Recommended under tank/canal/borewell command areas.,https://pjtsau.edu.in/
+maize,Warangal,kharif,red,medium,Good option for well-drained red and chalka soils with moderate rainfall.,https://pjtsau.edu.in/
+groundnut,Anantapur,kharif,red,low,Drought-tolerant choice for red sandy loam soils in low-rainfall zones.,https://angrau.ac.in/
+redgram,Anantapur,kharif,red,low,Intercrop or sole crop suitable for rainfed red soils.,https://angrau.ac.in/
+millets,Anantapur,kharif,red,low,Low water requirement crop resilient to dry spells.,https://angrau.ac.in/

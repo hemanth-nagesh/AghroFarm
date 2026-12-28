@@ -1,0 +1,35 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+uv.lock
+.python-version
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local OS / editor
+.DS_Store
+*.log
+
+# Local advisory PDFs (keep README tracked)
+backend/data/advisories/*.pdf
+
+# Smoke test generated audio
+backend/scripts/speech.wav
+speech.wav

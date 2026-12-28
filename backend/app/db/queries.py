@@ -1,0 +1,295 @@
+"""SQL queries for farm_profile, doses, crop_rules, doc_chunks, api_cache, requests, trace_log."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
+
+from app.db.pool import get_pool
+
+
+def _parse_date(val: Any) -> Optional[date]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, date):
+        return val
+    return date.fromisoformat(str(val))
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    out = dict(row)
+    for k, v in out.items():
+        if isinstance(v, (date, datetime)):
+            out[k] = v.isoformat()
+        elif isinstance(v, uuid.UUID):
+            out[k] = str(v)
+        elif hasattr(v, "__float__") and type(v).__name__ == "Decimal":
+            out[k] = float(v)
+    return out
+
+
+# ---------------- Farm profile ----------------
+
+async def get_farm_profile(session_id: str) -> Optional[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return None
+    uid = uuid.UUID(session_id)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM farm_profile WHERE session_id = $1", uid)
+        return _row_to_dict(row) if row else None
+
+
+async def upsert_farm_profile(session_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    pool = get_pool()
+    if pool is None:
+        return {"session_id": session_id, **data}
+    uid = uuid.UUID(session_id)
+    sowing_date = _parse_date(data.get("sowing_date"))
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO farm_profile (
+                session_id, village, district, lat, lon, crop, sowing_date, acres, soil, water, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, now())
+            ON CONFLICT (session_id) DO UPDATE SET
+                village = COALESCE(EXCLUDED.village, farm_profile.village),
+                district = COALESCE(EXCLUDED.district, farm_profile.district),
+                lat = COALESCE(EXCLUDED.lat, farm_profile.lat),
+                lon = COALESCE(EXCLUDED.lon, farm_profile.lon),
+                crop = COALESCE(EXCLUDED.crop, farm_profile.crop),
+                sowing_date = COALESCE(EXCLUDED.sowing_date, farm_profile.sowing_date),
+                acres = COALESCE(EXCLUDED.acres, farm_profile.acres),
+                soil = COALESCE(EXCLUDED.soil, farm_profile.soil),
+                water = COALESCE(EXCLUDED.water, farm_profile.water),
+                updated_at = now()
+            RETURNING *
+            """,
+            uid,
+            data.get("village"),
+            data.get("district"),
+            data.get("lat"),
+            data.get("lon"),
+            data.get("crop"),
+            sowing_date,
+            data.get("acres"),
+            data.get("soil"),
+            data.get("water"),
+        )
+        return _row_to_dict(row)
+
+
+# ---------------- Fertilizer doses ----------------
+
+async def find_doses(
+    crop: str,
+    stage: str,
+    *,
+    season: Optional[str] = None,
+    soil: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, crop, stage, season, soil,
+                   n_kg_acre, p2o5_kg_acre, k2o_kg_acre,
+                   source_url, source_page, reviewed
+            FROM dose_table
+            WHERE lower(crop) = lower($1)
+              AND lower(stage) = lower($2)
+              AND ($3::text IS NULL OR season IS NULL OR lower(season) = lower($3))
+              AND ($4::text IS NULL OR soil IS NULL OR lower(soil) = lower($4))
+            ORDER BY reviewed DESC, (soil IS NOT NULL)::int DESC, (season IS NOT NULL)::int DESC
+            LIMIT 5
+            """,
+            crop.strip(),
+            stage.strip(),
+            season.strip() if season else None,
+            soil.strip() if soil else None,
+        )
+        return [_row_to_dict(r) for r in rows]
+
+
+# ---------------- Crop rules & advisory documents ----------------
+
+async def find_crop_rules(
+    *,
+    district: Optional[str] = None,
+    season: Optional[str] = None,
+    soil: Optional[str] = None,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, crop, district, season, soil, water_need, notes, source_url
+            FROM crop_rules
+            WHERE ($1::text IS NULL OR district IS NULL OR lower(district) = lower($1))
+              AND ($2::text IS NULL OR season IS NULL OR lower(season) = lower($2))
+              AND ($3::text IS NULL OR soil IS NULL OR lower(soil) = lower($3))
+            ORDER BY (district IS NOT NULL)::int DESC, (soil IS NOT NULL)::int DESC
+            LIMIT $4
+            """,
+            district.strip() if district else None,
+            season.strip() if season else None,
+            soil.strip() if soil else None,
+            limit,
+        )
+        return [_row_to_dict(r) for r in rows]
+
+
+async def search_doc_chunks(
+    embedding: list[float],
+    *,
+    limit: int = 4,
+    min_similarity: float = 0.35,
+) -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None or not embedding:
+        return []
+    vec_literal = "[" + ",".join(f"{x:.8f}" for x in embedding) + "]"
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, title, source_url, content,
+                   1 - (embedding <=> $1::vector) AS similarity
+            FROM doc_chunks
+            WHERE embedding IS NOT NULL
+            ORDER BY embedding <=> $1::vector
+            LIMIT $2
+            """,
+            vec_literal,
+            limit,
+        )
+        results = [_row_to_dict(r) for r in rows]
+        return [r for r in results if float(r.get("similarity", 0)) >= min_similarity]
+
+
+# ---------------- API cache ----------------
+
+async def get_cache(key: str) -> Optional[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return None
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT value FROM api_cache WHERE key = $1 AND expires_at > now()",
+            key,
+        )
+        if not row:
+            return None
+        val = row["value"]
+        return json.loads(val) if isinstance(val, str) else val
+
+
+async def set_cache(key: str, value: dict[str, Any], ttl_seconds: int = 3600) -> None:
+    pool = get_pool()
+    if pool is None:
+        return
+    expires = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    payload = json.dumps(value)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO api_cache (key, value, expires_at)
+            VALUES ($1, $2::jsonb, $3)
+            ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                expires_at = EXCLUDED.expires_at
+            """,
+            key,
+            payload,
+            expires,
+        )
+
+
+# ---------------- Requests & Trace Log ----------------
+
+async def create_request(
+    session_id: Optional[str],
+    transcript: str,
+    answer: str,
+    agents: list[str],
+    request_id: Optional[str] = None,
+) -> str:
+    rid = uuid.UUID(request_id) if request_id else uuid.uuid4()
+    pool = get_pool()
+    if pool is None:
+        return str(rid)
+    sid = uuid.UUID(session_id) if session_id else None
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO requests (id, session_id, transcript, answer, agents)
+            VALUES ($1, $2, $3, $4, $5)
+            """,
+            rid,
+            sid,
+            transcript,
+            answer,
+            agents,
+        )
+    return str(rid)
+
+
+async def insert_trace_logs(request_id: str, traces: list[dict[str, Any]]) -> None:
+    pool = get_pool()
+    if pool is None or not traces:
+        return
+    rid = uuid.UUID(request_id)
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            """
+            INSERT INTO trace_log (request_id, step, model, latency_ms, error)
+            VALUES ($1, $2, $3, $4, $5)
+            """,
+            [
+                (
+                    rid,
+                    t.get("step"),
+                    t.get("model"),
+                    int(t.get("latency_ms", 0)),
+                    t.get("error"),
+                )
+                for t in traces
+            ],
+        )
+
+
+async def get_trace(request_id: str) -> dict[str, Any]:
+    pool = get_pool()
+    if pool is None:
+        return {"request_id": request_id, "steps": []}
+    rid = uuid.UUID(request_id)
+    async with pool.acquire() as conn:
+        req_row = await conn.fetchrow("SELECT * FROM requests WHERE id = $1", rid)
+        step_rows = await conn.fetch(
+            "SELECT id, step, model, latency_ms, error, created_at FROM trace_log WHERE request_id = $1 ORDER BY id ASC",
+            rid,
+        )
+        return {
+            "request_id": request_id,
+            "request": _row_to_dict(req_row) if req_row else None,
+            "steps": [_row_to_dict(r) for r in step_rows],
+        }
+
+
+async def prune_old_traces(days: int = 30) -> int:
+    """Free-tier housekeeping: remove requests/traces older than N days."""
+    pool = get_pool()
+    if pool is None:
+        return 0
+    async with pool.acquire() as conn:
+        res = await conn.execute(
+            "DELETE FROM requests WHERE created_at < now() - make_interval(days => $1)",
+            days,
+        )
+        return int(res.split()[-1])

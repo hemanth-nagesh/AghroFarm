@@ -1,0 +1,7 @@
+crop,stage,season,soil,n_kg_acre,p2o5_kg_acre,k2o_kg_acre,source_url,source_page,reviewed
+paddy,basal,kharif,loam,16,24,16,https://angrau.ac.in/REPLACE_WITH_EXACT_VYAVASAYA_PANCHANGAM_URL,1,false
+paddy,tillering,kharif,loam,16,0,0,https://angrau.ac.in/REPLACE_WITH_EXACT_VYAVASAYA_PANCHANGAM_URL,1,false
+paddy,panicle_initiation,kharif,loam,16,0,16,https://angrau.ac.in/REPLACE_WITH_EXACT_VYAVASAYA_PANCHANGAM_URL,1,false
+cotton,basal,kharif,black,12,24,12,https://pjtsau.edu.in/REPLACE_WITH_EXACT_PACKAGE_OF_PRACTICES_URL,1,false
+cotton,vegetative,kharif,black,12,0,0,https://pjtsau.edu.in/REPLACE_WITH_EXACT_PACKAGE_OF_PRACTICES_URL,1,false
+cotton,flowering,kharif,black,12,0,12,https://pjtsau.edu.in/REPLACE_WITH_EXACT_PACKAGE_OF_PRACTICES_URL,1,false

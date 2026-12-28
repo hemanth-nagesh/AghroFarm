@@ -1,0 +1,366 @@
+import React, { useEffect, useRef, useState } from "react";
+import Chat from "./components/Chat.jsx";
+import LocationPicker from "./components/LocationPicker.jsx";
+import PhotoInput from "./components/PhotoInput.jsx";
+import Recorder from "./components/Recorder.jsx";
+import TracePanel from "./components/TracePanel.jsx";
+
+function getOrCreateSessionId() {
+  const key = "kisan_voice_session_id";
+  let id = localStorage.getItem(key);
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem(key, id);
+  }
+  return id;
+}
+
+function base64ToObjectUrl(b64, contentType) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const blob = new Blob([bytes], { type: contentType || "audio/wav" });
+  return URL.createObjectURL(blob);
+}
+
+export default function App() {
+  const [sessionId] = useState(getOrCreateSessionId);
+  const [profile, setProfile] = useState({});
+  const [messages, setMessages] = useState([]);
+  const [photo, setPhoto] = useState(null);
+  const [photoPreview, setPhotoPreview] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [activeTrace, setActiveTrace] = useState(null);
+  const [health, setHealth] = useState(null);
+  const [recording, setRecording] = useState(false);
+  const [recordError, setRecordError] = useState("");
+  const [playingId, setPlayingId] = useState(null);
+  const mainRef = useRef(null);
+  const objectUrlsRef = useRef(new Set());
+  const audioRef = useRef(null);
+  const msgIdRef = useRef(0);
+
+  const nextMsgId = () => {
+    msgIdRef.current += 1;
+    return `msg-${msgIdRef.current}`;
+  };
+
+  const stopPlayback = () => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setPlayingId(null);
+  };
+
+  const speakWithSynthesis = (id, text) => {
+    if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setPlayingId(null);
+      return;
+    }
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "te-IN";
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    const teVoice = voices.find((v) => v.lang?.toLowerCase().startsWith("te"));
+    if (teVoice) utterance.voice = teVoice;
+    utterance.onend = () => setPlayingId((curr) => (curr === id ? null : curr));
+    utterance.onerror = () => setPlayingId((curr) => (curr === id ? null : curr));
+    setPlayingId(id);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const playMessage = (msg, { toggle = false } = {}) => {
+    if (!msg) return;
+    if (toggle && playingId === msg.id) {
+      stopPlayback();
+      return;
+    }
+    stopPlayback();
+
+    if (msg.audioUrl) {
+      if (!audioRef.current) {
+        audioRef.current = new Audio();
+      }
+      const audio = audioRef.current;
+      audio.src = msg.audioUrl;
+      audio.onended = () => setPlayingId((curr) => (curr === msg.id ? null : curr));
+      audio.onerror = () => {
+        if (toggle) {
+          speakWithSynthesis(msg.id, msg.text);
+        } else {
+          setPlayingId((curr) => (curr === msg.id ? null : curr));
+        }
+      };
+      setPlayingId(msg.id);
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          setPlayingId((curr) => (curr === msg.id ? null : curr));
+        });
+      }
+      return;
+    }
+
+    speakWithSynthesis(msg.id, msg.text);
+  };
+
+  const handleRecordingChange = (isRec) => {
+    if (isRec) {
+      stopPlayback();
+      if (!audioRef.current) {
+        audioRef.current = new Audio();
+      }
+    }
+    setRecording(isRec);
+  };
+
+  const createTrackedObjectUrl = (blob) => {
+    const url = URL.createObjectURL(blob);
+    objectUrlsRef.current.add(url);
+    return url;
+  };
+
+  const revokeTrackedObjectUrl = (url) => {
+    if (!url) return;
+    URL.revokeObjectURL(url);
+    objectUrlsRef.current.delete(url);
+  };
+
+  useEffect(() => {
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then(setHealth)
+      .catch(() => {});
+
+    fetch(`/api/profile/${sessionId}`)
+      .then((r) => (r.ok ? r.json() : {}))
+      .then(setProfile)
+      .catch(() => {});
+  }, [sessionId]);
+
+  useEffect(() => {
+    const el = mainRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+  }, [messages, loading, activeTrace]);
+
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    return () => {
+      stopPlayback();
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
+  const handlePhotoSelect = (file) => {
+    if (photoPreview) revokeTrackedObjectUrl(photoPreview);
+    setPhoto(file);
+    setPhotoPreview(createTrackedObjectUrl(file));
+  };
+
+  const clearPhoto = () => {
+    if (photoPreview) revokeTrackedObjectUrl(photoPreview);
+    setPhoto(null);
+    setPhotoPreview("");
+  };
+
+  const saveProfile = async (update) => {
+    try {
+      const r = await fetch(`/api/profile/${sessionId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(update),
+      });
+      if (r.ok) {
+        const saved = await r.json();
+        setProfile(saved);
+      }
+    } catch {
+      setProfile((prev) => ({ ...prev, ...update }));
+    }
+  };
+
+  const sendQuestion = async ({ audioBlob = null } = {}) => {
+    if (loading) return;
+    if (!audioBlob && !photo) return;
+
+    setLoading(true);
+    setRecordError("");
+    stopPlayback();
+    if (!audioRef.current) {
+      audioRef.current = new Audio();
+    }
+    const userLabel = audioBlob
+      ? photo
+        ? "వాయిస్ + పంట ఫోటో..."
+        : "వాయిస్ ప్రశ్న..."
+      : "పంట ఫోటో...";
+    setMessages((prev) => [
+      ...prev,
+      { id: nextMsgId(), role: "user", text: userLabel, photoUrl: photoPreview || null },
+    ]);
+
+    const form = new FormData();
+    form.append("session_id", sessionId);
+    if (audioBlob) form.append("audio", audioBlob, "q.wav");
+    if (photo) form.append("photo", photo, "crop.jpg");
+    if (profile?.village) form.append("village", profile.village);
+    if (profile?.district) form.append("district", profile.district);
+    if (profile?.lat != null) form.append("lat", String(profile.lat));
+    if (profile?.lon != null) form.append("lon", String(profile.lon));
+
+    // Detach photo without revoking immediately because the chat bubble displays it
+    setPhoto(null);
+    setPhotoPreview("");
+
+    try {
+      const r = await fetch("/api/ask", { method: "POST", body: form });
+      const data = await r.json();
+      if (!r.ok) {
+        throw new Error(data.detail || "సర్వర్‌లో లోపం జరిగింది.");
+      }
+
+      // Replace placeholder user bubble with actual STT transcript when available
+      if (audioBlob && data.transcript) {
+        setMessages((prev) => {
+          const copy = [...prev];
+          for (let i = copy.length - 1; i >= 0; i--) {
+            if (copy[i].role === "user") {
+              copy[i] = { ...copy[i], text: data.transcript };
+              break;
+            }
+          }
+          return copy;
+        });
+      }
+
+      const audioUrl = data.audio_base64
+        ? base64ToObjectUrl(data.audio_base64, data.audio_content_type)
+        : null;
+      if (audioUrl) {
+        objectUrlsRef.current.add(audioUrl);
+      }
+
+      const traceObj = { request_id: data.request_id, steps: data.traces || [] };
+
+      const assistantMsg = {
+        id: nextMsgId(),
+        role: "assistant",
+        text: data.answer || "సమాధానం రాలేదు.",
+        audioUrl,
+        agents: data.agents || [],
+        onViewTrace: () => setActiveTrace(traceObj),
+      };
+
+      setMessages((prev) => [...prev, assistantMsg]);
+      playMessage(assistantMsg);
+    } catch (err) {
+      const errorMsg = {
+        id: nextMsgId(),
+        role: "assistant",
+        text: err.message || "నెట్‌వర్క్ లోపం. దయచేసి మళ్లీ ప్రయత్నించండి.",
+      };
+      setMessages((prev) => [...prev, errorMsg]);
+      playMessage(errorMsg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <div className="app-top">
+        <header className="app-header">
+          <div className="header-title">
+            <h1>కిసాన్ వాయిస్</h1>
+            <p className="subtitle">మీ తెలుగు వ్యవసాయ సహాయకుడు</p>
+          </div>
+          {health && (
+            <span className={`health-pill ${health.database_connected ? "ok" : "warn"}`}>
+              {health.database_connected ? "DB సిద్ధం" : "ఆఫ్‌లైన్"}
+            </span>
+          )}
+        </header>
+
+        <LocationPicker profile={profile} onSave={saveProfile} />
+      </div>
+
+      <main className="app-main" ref={mainRef}>
+        <Chat
+          messages={messages}
+          loading={loading}
+          playingId={playingId}
+          onToggleSpeak={(msg) => playMessage(msg, { toggle: true })}
+        />
+        <TracePanel trace={activeTrace} onClose={() => setActiveTrace(null)} />
+      </main>
+
+      <footer className="bottom-dock">
+        {recordError && <p className="dock-error">{recordError}</p>}
+
+        {photo && photoPreview && (
+          <div className="dock-photo-strip">
+            <div className="photo-preview">
+              <img src={photoPreview} alt="పంట ఫోటో" />
+              <button
+                type="button"
+                className="btn-clear"
+                onClick={clearPhoto}
+                aria-label="ఫోటో తొలగించు"
+              >
+                ×
+              </button>
+            </div>
+            <span className="dock-photo-hint">మాట్లాడండి లేదా ఫోటోను పంపండి</span>
+          </div>
+        )}
+
+        <div className="dock-controls">
+          <div className="dock-side dock-left">
+            <PhotoInput
+              disabled={loading || recording}
+              hasPhoto={Boolean(photo)}
+              onSelect={handlePhotoSelect}
+              onError={setRecordError}
+            />
+          </div>
+
+          <div className="dock-center">
+            <Recorder
+              disabled={loading}
+              onRecordingChange={handleRecordingChange}
+              onError={setRecordError}
+              onRecorded={(blob) => sendQuestion({ audioBlob: blob })}
+            />
+          </div>
+
+          <div className="dock-side dock-right">
+            {photo && !recording && (
+              <button
+                type="button"
+                className="btn-icon btn-send-photo"
+                onClick={() => sendQuestion()}
+                disabled={loading}
+                aria-label="ఫోటో పంపండి"
+                title="ఫోటో పంపండి"
+              >
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M22 2L11 13" />
+                  <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+                </svg>
+              </button>
+            )}
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}

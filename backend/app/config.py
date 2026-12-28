@@ -1,0 +1,108 @@
+"""Backend configuration loaded from environment / .env."""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+from pydantic import BaseModel
+
+# Load .env from repo root (when running locally) or backend/
+_ROOT_ENV = Path(__file__).resolve().parents[2] / ".env"
+_BACKEND_ENV = Path(__file__).resolve().parents[1] / ".env"
+if _ROOT_ENV.exists():
+    load_dotenv(_ROOT_ENV)
+elif _BACKEND_ENV.exists():
+    load_dotenv(_BACKEND_ENV)
+else:
+    load_dotenv()
+
+
+REQUIRED_KEYS = (
+    "GEMINI_API_KEY",
+    "GEMINI_MODEL",
+    "GEMINI_EMBED_MODEL",
+    "GNANI_API_KEY",
+    "GNANI_STT_MODEL",
+    "GNANI_TTS_MODEL",
+    "GNANI_TTS_VOICE",
+    "OPENWEATHERMAP_API_KEY",
+    "TAVILY_API_KEY",
+    "DATABASE_URL",
+    "SUPABASE_URL",
+    "SUPABASE_SERVICE_ROLE_KEY",
+)
+
+
+class Settings(BaseModel):
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = ""
+    GEMINI_EMBED_MODEL: str = ""
+    GNANI_API_KEY: str = ""
+    GNANI_STT_MODEL: str = "prisma-v3.0"
+    GNANI_TTS_MODEL: str = "timbre-v3.0"
+    GNANI_TTS_VOICE: str = ""
+    GNANI_TTS_CONTAINER: str = "wav"
+    OPENWEATHERMAP_API_KEY: str = ""
+    TAVILY_API_KEY: str = ""
+    DATABASE_URL: str = ""
+    SUPABASE_URL: str = ""
+    SUPABASE_SERVICE_ROLE_KEY: str = ""
+
+    # Runtime limits suited for Render free plan (512 MB RAM)
+    MAX_AUDIO_BYTES: int = 8 * 1024 * 1024
+    MAX_PHOTO_BYTES: int = 2 * 1024 * 1024
+    MAX_TEXT_CHARS: int = 1000
+    RATE_LIMIT_REQUESTS: int = 20
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    LLM_TIMEOUT_SECONDS: float = 25.0
+    HTTP_TIMEOUT_SECONDS: float = 20.0
+    TTS_CACHE_BUCKET: str = "tts-cache"
+
+    @classmethod
+    def from_env(cls, *, strict: bool = False) -> "Settings":
+        values = {
+            "GEMINI_API_KEY": os.getenv("GEMINI_API_KEY", "").strip(),
+            "GEMINI_MODEL": os.getenv("GEMINI_MODEL", "").strip(),
+            "GEMINI_EMBED_MODEL": os.getenv("GEMINI_EMBED_MODEL", "").strip(),
+            "GNANI_API_KEY": os.getenv("GNANI_API_KEY", "").strip(),
+            "GNANI_STT_MODEL": os.getenv("GNANI_STT_MODEL", "prisma-v3.0").strip() or "prisma-v3.0",
+            "GNANI_TTS_MODEL": os.getenv("GNANI_TTS_MODEL", "timbre-v3.0").strip() or "timbre-v3.0",
+            "GNANI_TTS_VOICE": os.getenv("GNANI_TTS_VOICE", "").strip(),
+            "GNANI_TTS_CONTAINER": os.getenv("GNANI_TTS_CONTAINER", "wav").strip() or "wav",
+            "OPENWEATHERMAP_API_KEY": os.getenv("OPENWEATHERMAP_API_KEY", "").strip(),
+            "TAVILY_API_KEY": os.getenv("TAVILY_API_KEY", "").strip(),
+            "DATABASE_URL": os.getenv("DATABASE_URL", "").strip(),
+            "SUPABASE_URL": os.getenv("SUPABASE_URL", "").strip(),
+            "SUPABASE_SERVICE_ROLE_KEY": os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip(),
+        }
+        settings = cls(**values)
+        if strict:
+            settings.validate_required()
+        return settings
+
+    def missing_keys(self) -> list[str]:
+        return [k for k in REQUIRED_KEYS if not getattr(self, k)]
+
+    def validate_required(self, keys: Optional[list[str]] = None) -> None:
+        check = keys if keys is not None else list(REQUIRED_KEYS)
+        missing = [k for k in check if not getattr(self, k)]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}. "
+                "Copy .env.example to .env and fill in all values."
+            )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached Settings instance (non-strict so unit tests & Phase 1 health can boot)."""
+    strict = os.getenv("STRICT_CONFIG", "false").lower() in {"1", "true", "yes"}
+    return Settings.from_env(strict=strict)
+
+
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
