@@ -24,10 +24,12 @@ from app.db.queries import (
     get_farm_profile,
     get_recent_conversation,
     get_trace,
+    insert_doc_chunk,
     insert_trace_logs,
     upsert_farm_profile,
 )
 from app.graph import kisan_graph
+from app.services.gemini import embed_text
 from app.services.gnani import stt, tts_stream_mp3, tts_with_cache
 from app.services.http_client import close_shared_http_client
 from app.services.openweather import reverse_geocode
@@ -88,6 +90,43 @@ async def lifespan(_app: FastAPI):
 _bg_tasks: set[asyncio.Task[Any]] = set()
 
 
+async def _maybe_ingest_web_kb(
+    transcript: str,
+    answer: str,
+    web_result: Optional[dict[str, Any]],
+    safety_passed: bool,
+) -> None:
+    """Ingest durable, safety-passed, trusted-domain web answers into doc_chunks (verified=False)."""
+    if not safety_passed or not web_result or not web_result.get("ok"):
+        return
+    if not web_result.get("cacheable_to_kb"):
+        return
+    clean_answer = (answer or "").strip()
+    if len(clean_answer) < 40:
+        return
+    trusted_sources = [s for s in (web_result.get("sources") or []) if s.get("trusted") and str(s.get("url") or "").startswith("http")]
+    if not trusted_sources:
+        return
+    settings = get_settings()
+    if not settings.GEMINI_API_KEY or not settings.GEMINI_EMBED_MODEL:
+        return
+    top_src = trusted_sources[0]
+    topic = web_result.get("topic") or "general"
+    title = f"[web:{topic}] {(top_src.get('title') or transcript[:80]).strip()}"
+    embed_input = f"{transcript.strip()}\n{clean_answer[:400]}"
+    try:
+        vec = await embed_text(embed_input)
+        await insert_doc_chunk(
+            title=title,
+            source_url=str(top_src["url"]).strip(),
+            content=clean_answer,
+            embedding=vec,
+            verified=False,  # Requires Deep-Research review before crop/fertilizer agents cite it
+        )
+    except Exception as exc:
+        logger.warning("Failed to ingest web answer into doc_chunks: %s", exc)
+
+
 def _spawn_bg_persist(
     sid: Optional[str],
     transcript: str,
@@ -95,8 +134,11 @@ def _spawn_bg_persist(
     agents_run: list[str],
     request_id: str,
     all_traces: list[dict[str, Any]],
+    *,
+    web_result: Optional[dict[str, Any]] = None,
+    safety_passed: bool = True,
 ) -> None:
-    """Persist request and trace logs off the critical response path (best effort)."""
+    """Persist request, trace logs, and eligible web KB chunks off the critical response path."""
 
     async def _job() -> None:
         try:
@@ -104,6 +146,7 @@ def _spawn_bg_persist(
             await insert_trace_logs(request_id, all_traces)
         except Exception as exc:
             logger.warning("Failed to persist request/trace_log: %s", exc)
+        await _maybe_ingest_web_kb(transcript, answer, web_result, safety_passed)
 
     task = asyncio.create_task(_job())
     _bg_tasks.add(task)
@@ -285,6 +328,8 @@ async def ask(
     agents_run = final_state.get("agents_run") or []
     all_traces = list(final_state.get("traces") or [])
     safety_passed = bool(final_state.get("safety_passed", True))
+    sources = list(final_state.get("sources") or [])
+    web_result = final_state.get("web_result")
 
     # 5. Synthesize speech via Gnani TTS (never drop text answer if TTS fails)
     audio_b64: Optional[str] = None
@@ -315,8 +360,17 @@ async def ask(
                 }
             )
 
-    # 6. Persist request & trace_log in background (never block HTTP response)
-    _spawn_bg_persist(sid, transcript, display_te, agents_run, request_id, all_traces)
+    # 6. Persist request, trace_log, and eligible web KB chunk in background (never block HTTP response)
+    _spawn_bg_persist(
+        sid,
+        transcript,
+        display_te,
+        agents_run,
+        request_id,
+        all_traces,
+        web_result=web_result,
+        safety_passed=safety_passed,
+    )
 
     return {
         "request_id": request_id,
@@ -328,6 +382,7 @@ async def ask(
         "audio_content_type": audio_ctype,
         "agents": agents_run,
         "safety_passed": safety_passed,
+        "sources": sources,
         "traces": all_traces,
         "followup": bool(final_state.get("followup_question_te")),
     }
@@ -493,14 +548,21 @@ async def ask_stream(
         }
 
         async def _persist(final_result: dict[str, Any], agents_run: list[str], all_traces: list[dict[str, Any]]) -> None:
+            answer_txt = final_result.get("display_te") or ""
             await create_request(
                 sid,
                 transcript,
-                final_result.get("display_te") or "",
+                answer_txt,
                 agents_run,
                 request_id=request_id,
             )
             await insert_trace_logs(request_id, all_traces)
+            await _maybe_ingest_web_kb(
+                transcript,
+                answer_txt,
+                final_result.get("web_result"),
+                bool(final_result.get("safety_passed", True)),
+            )
 
         async for chunk in stream_kisan_response(initial_state=initial_state, on_complete=_persist):
             yield chunk
@@ -653,6 +715,8 @@ async def ask_fast(
         all_traces = list(final_state.get("traces") or [])
         safety_passed = bool(final_state.get("safety_passed", True))
         followup = bool(final_state.get("followup_question_te"))
+        sources = list(final_state.get("sources") or [])
+        web_result = final_state.get("web_result")
 
         # Emit full clean answer text IMMEDIATELY before TTS starts
         yield format_sse(
@@ -663,6 +727,7 @@ async def ask_fast(
                 "agents": agents_run,
                 "safety_passed": safety_passed,
                 "followup": followup,
+                "sources": sources,
             }
         )
 
@@ -695,7 +760,16 @@ async def ask_fast(
             )
             yield format_sse({"type": "audio_end", "chunks": chunk_index, "content_type": "audio/mpeg"})
 
-        _spawn_bg_persist(sid, transcript, display_te, agents_run, request_id, all_traces)
+        _spawn_bg_persist(
+            sid,
+            transcript,
+            display_te,
+            agents_run,
+            request_id,
+            all_traces,
+            web_result=web_result,
+            safety_passed=safety_passed,
+        )
 
         yield format_sse(
             {
@@ -708,6 +782,7 @@ async def ask_fast(
                 "agents": agents_run,
                 "safety_passed": safety_passed,
                 "followup": followup,
+                "sources": sources,
                 "traces": all_traces,
             }
         )

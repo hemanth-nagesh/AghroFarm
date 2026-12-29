@@ -3,11 +3,39 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.db.pool import get_pool
+
+logger = logging.getLogger(__name__)
+_doc_chunks_verified_cache: dict[int, bool] = {}
+
+
+async def _doc_chunks_has_verified(conn: Any, pool: Any) -> bool:
+    """Check once per pool whether doc_chunks has the `verified` boolean column."""
+    pool_id = id(pool)
+    if pool_id in _doc_chunks_verified_cache:
+        return _doc_chunks_verified_cache[pool_id]
+    try:
+        exists = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'doc_chunks'
+                  AND column_name = 'verified'
+            )
+            """
+        )
+        has_col = bool(exists)
+    except Exception:
+        has_col = False
+    _doc_chunks_verified_cache[pool_id] = has_col
+    return has_col
 
 
 def _parse_date(val: Any) -> Optional[date]:
@@ -151,26 +179,113 @@ async def search_doc_chunks(
     *,
     limit: int = 4,
     min_similarity: float = 0.35,
+    verified_only: bool = False,
 ) -> list[dict[str, Any]]:
     pool = get_pool()
     if pool is None or not embedding:
         return []
     vec_literal = "[" + ",".join(f"{x:.8f}" for x in embedding) + "]"
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT id, title, source_url, content,
-                   1 - (embedding <=> $1::vector) AS similarity
-            FROM doc_chunks
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> $1::vector
-            LIMIT $2
-            """,
-            vec_literal,
-            limit,
-        )
+        has_verified = await _doc_chunks_has_verified(conn, pool)
+        if has_verified:
+            where_verified = "AND verified = true" if verified_only else ""
+            rows = await conn.fetch(
+                f"""
+                SELECT id, title, source_url, content, verified,
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM doc_chunks
+                WHERE embedding IS NOT NULL {where_verified}
+                ORDER BY embedding <=> $1::vector
+                LIMIT $2
+                """,
+                vec_literal,
+                limit,
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT id, title, source_url, content,
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM doc_chunks
+                WHERE embedding IS NOT NULL
+                ORDER BY embedding <=> $1::vector
+                LIMIT $2
+                """,
+                vec_literal,
+                limit,
+            )
         results = [_row_to_dict(r) for r in rows]
         return [r for r in results if float(r.get("similarity", 0)) >= min_similarity]
+
+
+async def insert_doc_chunk(
+    title: str,
+    source_url: str,
+    content: str,
+    embedding: list[float],
+    *,
+    verified: bool = False,
+    dedupe_similarity: float = 0.92,
+) -> Optional[int]:
+    """Persist a grounded chunk into doc_chunks with duplicate prevention.
+
+    If the `verified` column has not been migrated yet and `verified=False`,
+    ingestion is skipped so unreviewed web answers never pollute crop advisory RAG.
+    """
+    pool = get_pool()
+    clean_content = (content or "").strip()
+    clean_url = (source_url or "").strip()
+    if pool is None or not embedding or not clean_content or not clean_url:
+        return None
+    vec_literal = "[" + ",".join(f"{x:.8f}" for x in embedding) + "]"
+    async with pool.acquire() as conn:
+        has_verified = await _doc_chunks_has_verified(conn, pool)
+        if not verified and not has_verified:
+            logger.info("Skipping unverified doc_chunk ingestion; run schema.sql to add doc_chunks.verified.")
+            return None
+
+        dup_id = await conn.fetchval(
+            """
+            SELECT id
+            FROM doc_chunks
+            WHERE source_url = $1
+              AND embedding IS NOT NULL
+              AND (1 - (embedding <=> $2::vector)) >= $3
+            LIMIT 1
+            """,
+            clean_url,
+            vec_literal,
+            dedupe_similarity,
+        )
+        if dup_id is not None:
+            return int(dup_id)
+
+        if has_verified:
+            new_id = await conn.fetchval(
+                """
+                INSERT INTO doc_chunks (title, source_url, content, embedding, verified)
+                VALUES ($1, $2, $3, $4::vector, $5)
+                RETURNING id
+                """,
+                (title or "").strip()[:200],
+                clean_url,
+                clean_content[:2000],
+                vec_literal,
+                bool(verified),
+            )
+        else:
+            new_id = await conn.fetchval(
+                """
+                INSERT INTO doc_chunks (title, source_url, content, embedding)
+                VALUES ($1, $2, $3, $4::vector)
+                RETURNING id
+                """,
+                (title or "").strip()[:200],
+                clean_url,
+                clean_content[:2000],
+                vec_literal,
+            )
+        return int(new_id) if new_id is not None else None
 
 
 # ---------------- API cache ----------------
@@ -292,10 +407,38 @@ async def insert_trace_logs(request_id: str, traces: list[dict[str, Any]]) -> No
         )
 
 
+def _extract_sources_from_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for step in steps:
+        if step.get("step") != "web_source":
+            continue
+        raw_model = str(step.get("model") or "").strip()
+        if not raw_model:
+            continue
+        if "|" in raw_model:
+            tag, url = raw_model.split("|", 1)
+        else:
+            tag, url = "web", raw_model
+        url = url.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        tag_l = tag.strip().lower()
+        sources.append(
+            {
+                "url": url,
+                "source_type": tag_l,
+                "trusted": tag_l in {"trusted", "doc_cache"},
+            }
+        )
+    return sources
+
+
 async def get_trace(request_id: str) -> dict[str, Any]:
     pool = get_pool()
     if pool is None:
-        return {"request_id": request_id, "steps": []}
+        return {"request_id": request_id, "steps": [], "sources": []}
     rid = uuid.UUID(request_id)
     async with pool.acquire() as conn:
         req_row = await conn.fetchrow("SELECT * FROM requests WHERE id = $1", rid)
@@ -303,10 +446,12 @@ async def get_trace(request_id: str) -> dict[str, Any]:
             "SELECT id, step, model, latency_ms, error, created_at FROM trace_log WHERE request_id = $1 ORDER BY id ASC",
             rid,
         )
+        steps = [_row_to_dict(r) for r in step_rows]
         return {
             "request_id": request_id,
             "request": _row_to_dict(req_row) if req_row else None,
-            "steps": [_row_to_dict(r) for r in step_rows],
+            "steps": steps,
+            "sources": _extract_sources_from_steps(steps),
         }
 
 

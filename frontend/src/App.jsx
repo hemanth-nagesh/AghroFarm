@@ -252,6 +252,7 @@ export default function App() {
         streaming: true,
         statusText: audioBlob ? STAGE_LABELS_TE.transcribing : STAGE_LABELS_TE.thinking,
         audioUrl: null,
+        sources: [],
       },
     ]);
 
@@ -317,6 +318,7 @@ export default function App() {
               text: finalAnswer || "సమాధానం రాలేదు.",
               streaming: false,
               statusText: "",
+              sources: Array.isArray(event.sources) ? event.sources : m.sources || [],
             }));
             break;
           }
@@ -343,6 +345,10 @@ export default function App() {
               streaming: false,
               statusText: "",
               audioUrl: replayUrl,
+              sources:
+                Array.isArray(event.sources) && event.sources.length > 0
+                  ? event.sources
+                  : m.sources || [],
             }));
             break;
           }

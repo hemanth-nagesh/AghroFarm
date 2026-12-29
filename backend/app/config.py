@@ -54,6 +54,8 @@ class Settings(BaseModel):
     WEATHER_PROVIDER: str = "openmeteo_primary"
     WEATHER_CACHE_TTL_SECONDS: int = 1800
     TAVILY_API_KEY: str = ""
+    WEB_CACHE_PRICE_TTL_SECONDS: int = 3600
+    WEB_CACHE_GENERAL_TTL_SECONDS: int = 86400
     DATABASE_URL: str = ""
     SUPABASE_URL: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
@@ -87,6 +89,8 @@ class Settings(BaseModel):
             "WEATHER_PROVIDER": (os.getenv("WEATHER_PROVIDER", "openmeteo_primary").strip() or "openmeteo_primary").lower(),
             "WEATHER_CACHE_TTL_SECONDS": int(os.getenv("WEATHER_CACHE_TTL_SECONDS", "1800").strip() or "1800"),
             "TAVILY_API_KEY": os.getenv("TAVILY_API_KEY", "").strip(),
+            "WEB_CACHE_PRICE_TTL_SECONDS": int(os.getenv("WEB_CACHE_PRICE_TTL_SECONDS", "3600").strip() or "3600"),
+            "WEB_CACHE_GENERAL_TTL_SECONDS": int(os.getenv("WEB_CACHE_GENERAL_TTL_SECONDS", "86400").strip() or "86400"),
             "DATABASE_URL": os.getenv("DATABASE_URL", "").strip(),
             "SUPABASE_URL": os.getenv("SUPABASE_URL", "").strip(),
             "SUPABASE_SERVICE_ROLE_KEY": os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip(),

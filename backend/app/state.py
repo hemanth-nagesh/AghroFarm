@@ -22,8 +22,8 @@ class KisanState(TypedDict, total=False):
     history: list[dict[str, str]]  # up to 3 recent {"human": ..., "ai": ...} pairs
 
     # Router output
-    intents: list[str]  # subset of ["weather", "fertilizer", "crop", "doctor", "general"]
-    router_source: str  # "rules" | "gemini"
+    intents: list[str]  # subset of ["weather", "fertilizer", "crop", "doctor", "web_research", "general"]
+    router_source: str  # "rules" | "rules_fastpath" | "rules_fallback" | "gemini"
     extracted_crop: Optional[str]
     extracted_stage: Optional[str]
     extracted_acres: Optional[float]
@@ -33,6 +33,9 @@ class KisanState(TypedDict, total=False):
     extracted_soil: Optional[str]
     extracted_water: Optional[str]
     extracted_season: Optional[str]
+    web_topic: Optional[str]  # "price" | "scheme" | "alert" | "medicine" | "general"
+    extracted_commodity: Optional[str]
+    freshness: Optional[str]  # "today" | "this_week" | "general"
     timeframe: Optional[str]  # "today" | "tomorrow" | "day_after_tomorrow" | "multi_day" | "week" | "specific_day"
     num_days: Optional[int]
     target_date: Optional[str]
@@ -45,6 +48,8 @@ class KisanState(TypedDict, total=False):
     fertilizer_result: Optional[dict[str, Any]]
     crop_result: Optional[dict[str, Any]]
     doctor_result: Optional[dict[str, Any]]
+    web_result: Optional[dict[str, Any]]
+    sources: list[dict[str, Any]]
 
     # Final writing & safety
     display_te: str

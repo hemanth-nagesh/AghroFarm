@@ -62,7 +62,7 @@ async def crop_node(state: KisanState) -> dict[str, Any]:
         if settings.GEMINI_API_KEY and settings.GEMINI_EMBED_MODEL:
             try:
                 q_vec = await embed_text(query_text)
-                docs = await search_doc_chunks(q_vec, limit=4)
+                docs = await search_doc_chunks(q_vec, limit=4, verified_only=True)
             except Exception as emb_exc:
                 errors.append(f"crop_embed: {emb_exc}")
 

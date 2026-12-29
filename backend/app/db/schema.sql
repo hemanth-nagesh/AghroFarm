@@ -48,8 +48,10 @@ create table if not exists doc_chunks (
   title text,
   source_url text,
   content text,
-  embedding vector(768)
+  embedding vector(768),
+  verified boolean default false
 );
+alter table doc_chunks add column if not exists verified boolean default false;
 
 create table if not exists api_cache (
   key text primary key,

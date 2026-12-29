@@ -1,4 +1,4 @@
-"""LangGraph workflow: router -> weather/fertilizer -> crop (after weather) & doctor -> writer -> safety."""
+"""LangGraph workflow: router -> weather/fertilizer/crop/doctor/web -> writer -> safety."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from app.agents.fertilizer import fertilizer_node
 from app.agents.router import router_node
 from app.agents.safety import safety_node
 from app.agents.weather import weather_node
+from app.agents.web import web_node
 from app.agents.writer import writer_node
 from app.state import KisanState
 
@@ -47,6 +48,11 @@ async def run_agents_node(state: KisanState) -> dict[str, Any]:
         d_out = await doctor_node(merged)  # type: ignore[arg-type]
         merged.update(d_out)
         updates.update(d_out)
+
+    if "web_research" in intents:
+        web_out = await web_node(merged)  # type: ignore[arg-type]
+        merged.update(web_out)
+        updates.update(web_out)
 
     return updates
 

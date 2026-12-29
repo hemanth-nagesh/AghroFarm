@@ -10,7 +10,11 @@ import time
 from typing import Any, AsyncIterator, Optional
 
 from app.agents.router import router_node
-from app.agents.safety import validate_answer_safety, validate_weather_numbers
+from app.agents.safety import (
+    detect_safe_fallback_msg,
+    validate_answer_safety,
+    validate_weather_numbers,
+)
 from app.agents.writer import _deterministic_fallback_te, stream_writer_display_te
 from app.config import get_settings
 from app.graph import run_agents_node
@@ -54,8 +58,9 @@ def _safety_check_text(
     fert = state.get("fertilizer_result")
     doc = state.get("doctor_result")
     weather = state.get("weather_result")
+    web = state.get("web_result")
     intents = state.get("intents") or []
-    passed, violations = validate_answer_safety(text, fert, doc, intents)
+    passed, violations = validate_answer_safety(text, fert, doc, intents, web_result=web)
     w_violations = validate_weather_numbers(text, weather)
     if w_violations:
         violations.extend(w_violations)
@@ -70,6 +75,7 @@ def _weather_only(state: dict[str, Any]) -> bool:
         and not state.get("fertilizer_result")
         and not state.get("crop_result")
         and not state.get("doctor_result")
+        and not state.get("web_result")
     )
 
 
@@ -211,6 +217,8 @@ async def stream_kisan_response(
         "safety_passed": True,
         "safety_notes": [],
         "followup": False,
+        "sources": [],
+        "web_result": None,
     }
 
     async def _tts_fifo_worker() -> None:
@@ -275,6 +283,8 @@ async def stream_kisan_response(
             state.update(a_out)
             traces[:] = list(state.get("traces") or [])
             agents_run[:] = list(state.get("agents_run") or [])
+            final_result["sources"] = list(state.get("sources") or [])
+            final_result["web_result"] = state.get("web_result")
 
             await event_q.put(
                 {
@@ -440,8 +450,8 @@ async def stream_kisan_response(
                 tts_worker_task = None
 
                 if not safety_passed:
-                    safe_disp = _UNSAFE_DOSE_FALLBACK_TE
-                    safe_sp = _UNSAFE_DOSE_FALLBACK_TE
+                    safe_disp = detect_safe_fallback_msg(transcript, full_text)
+                    safe_sp = safe_disp
                 else:
                     safe_disp, safe_sp = format_weather_te(state["weather_result"])
 
@@ -546,6 +556,7 @@ async def stream_kisan_response(
             "agents": agents_run,
             "safety_passed": final_result["safety_passed"],
             "followup": final_result["followup"],
+            "sources": final_result["sources"],
             "traces": traces,
         }
     )
