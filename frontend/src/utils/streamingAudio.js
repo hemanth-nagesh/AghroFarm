@@ -207,13 +207,23 @@ export class StreamingPcmPlayer {
   }
 }
 
+// Tiny 44-byte valid silent WAV data URI used to unlock HTMLAudioElement inside a mobile user gesture
+const SILENT_WAV_DATA_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
 /**
  * Progressive MP3 SSE streaming player using MediaSource Extensions (MSE) when available,
- * with automatic buffered Blob fallback. Stores chunks for instant zero-latency replay.
+ * with automatic buffered Blob fallback and mobile autoplay unlocking.
+ * Stores chunks for instant zero-latency replay.
  */
 export class StreamingMp3Player {
   constructor({ onPlayStart, onComplete } = {}) {
     this.audio = typeof Audio !== "undefined" ? new Audio() : null;
+    if (this.audio) {
+      this.audio.preload = "auto";
+      this.audio.playsInline = true;
+      this.audio.setAttribute("playsinline", "");
+    }
     this.onPlayStart = onPlayStart || (() => {});
     this.onComplete = onComplete || (() => {});
     this.mediaSource = null;
@@ -227,11 +237,42 @@ export class StreamingMp3Player {
     this.playStarted = false;
     this._endOfStreamDone = false;
     this._mseFailed = false;
+    this._unlocked = false;
+  }
+
+  /**
+   * Call synchronously inside a user gesture (e.g. mic button tap or send click)
+   * so iOS Safari / Android Chrome allow async playback after STT/LLM/auto-stop.
+   */
+  unlock() {
+    if (!this.audio || this._unlocked) return;
+    try {
+      this.audio.muted = true;
+      this.audio.src = SILENT_WAV_DATA_URI;
+      const p = this.audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          this._unlocked = true;
+          this.audio.pause();
+          this.audio.currentTime = 0;
+          this.audio.muted = false;
+        }).catch(() => {
+          this.audio.muted = false;
+        });
+      } else {
+        this._unlocked = true;
+        this.audio.pause();
+        this.audio.muted = false;
+      }
+    } catch {
+      this.audio.muted = false;
+    }
   }
 
   static supportsMseMp3() {
     if (typeof window === "undefined") return false;
-    const MS = window.MediaSource || window.ManagedMediaSource;
+    // Standard MediaSource only (iOS ManagedMediaSource stalls/fails on raw audio/mpeg frames)
+    const MS = window.MediaSource;
     if (!MS || typeof MS.isTypeSupported !== "function") return false;
     try {
       return MS.isTypeSupported("audio/mpeg");
@@ -254,15 +295,26 @@ export class StreamingMp3Player {
     this.useMse = false;
 
     if (!this.audio) return;
+    this.audio.muted = false;
     this.audio.onended = () => {
       if (!this.stopped) this.onComplete();
     };
     this.audio.onerror = () => {
-      if (!this.stopped && !this.useMse) this.onComplete();
+      if (this.stopped) return;
+      if (this.useMse) {
+        this._mseFailed = true;
+        this.useMse = false;
+        this.playStarted = false;
+        if (this.streamEnded) {
+          this._playFromBlob();
+        }
+        return;
+      }
+      this.onComplete();
     };
 
     if (StreamingMp3Player.supportsMseMp3()) {
-      const MS = window.MediaSource || window.ManagedMediaSource;
+      const MS = window.MediaSource;
       try {
         this.mediaSource = new MS();
         this.objectUrl = URL.createObjectURL(this.mediaSource);
@@ -278,11 +330,15 @@ export class StreamingMp3Player {
             sb.addEventListener("error", () => {
               this._mseFailed = true;
               this.useMse = false;
+              this.playStarted = false;
+              if (this.streamEnded) this._playFromBlob();
             });
             this._flushQueue();
           } catch {
             this._mseFailed = true;
             this.useMse = false;
+            this.playStarted = false;
+            if (this.streamEnded) this._playFromBlob();
           }
         }, { once: true });
       } catch {
@@ -305,6 +361,24 @@ export class StreamingMp3Player {
     }
   }
 
+  _playFromBlob() {
+    const blob = this.buildReplayBlob();
+    if (blob && this.audio) {
+      if (this.objectUrl) {
+        URL.revokeObjectURL(this.objectUrl);
+      }
+      this.objectUrl = URL.createObjectURL(blob);
+      this.audio.src = this.objectUrl;
+      this.audio.onended = () => {
+        if (!this.stopped) this.onComplete();
+      };
+      this.playStarted = false;
+      this._tryStartPlayback();
+    } else {
+      this.onComplete();
+    }
+  }
+
   _flushQueue() {
     if (this.stopped || !this.useMse || !this.sourceBuffer || this.sourceBuffer.updating) return;
     if (this.pendingQueue.length > 0) {
@@ -315,6 +389,8 @@ export class StreamingMp3Player {
       } catch {
         this._mseFailed = true;
         this.useMse = false;
+        this.playStarted = false;
+        if (this.streamEnded) this._playFromBlob();
       }
       return;
     }
@@ -363,22 +439,8 @@ export class StreamingMp3Player {
       if (!this.playStarted) this._tryStartPlayback();
       return;
     }
-    // Fallback for browsers without MSE audio/mpeg: play full blob right away
-    const blob = this.buildReplayBlob();
-    if (blob && this.audio) {
-      if (this.objectUrl) {
-        URL.revokeObjectURL(this.objectUrl);
-      }
-      this.objectUrl = URL.createObjectURL(blob);
-      this.audio.src = this.objectUrl;
-      this.audio.onended = () => {
-        if (!this.stopped) this.onComplete();
-      };
-      this.playStarted = false;
-      this._tryStartPlayback();
-    } else {
-      this.onComplete();
-    }
+    // Fallback for browsers without MSE audio/mpeg (e.g. iOS Safari): play full blob right away
+    this._playFromBlob();
   }
 
   stop() {
@@ -388,10 +450,9 @@ export class StreamingMp3Player {
       this.audio.onended = null;
       this.audio.onerror = null;
       try {
+        // Pause without removeAttribute("src")/load() so mobile Safari keeps gesture unlock intact
         this.audio.pause();
         this.audio.currentTime = 0;
-        this.audio.removeAttribute("src");
-        this.audio.load();
       } catch {
         // ignore
       }

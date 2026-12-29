@@ -121,6 +121,11 @@ export default function App() {
       if (!audioRef.current) {
         audioRef.current = new Audio();
       }
+      if (!mp3PlayerRef.current) {
+        mp3PlayerRef.current = new StreamingMp3Player();
+      }
+      // Unlock HTMLAudioElement on the user's mic tap so mobile auto-play works after 2s auto-stop
+      mp3PlayerRef.current.unlock();
     }
     setRecording(isRec);
   };
@@ -224,6 +229,8 @@ export default function App() {
     const userMsgId = nextMsgId();
     const assistantMsgId = nextMsgId();
 
+    // Unlock before reset() so unlock() never overwrites a MediaSource src URL
+    mp3Player.unlock();
     mp3Player.reset({
       onPlayStart: () => setPlayingId(assistantMsgId),
       onComplete: () => setPlayingId((curr) => (curr === assistantMsgId ? null : curr)),
