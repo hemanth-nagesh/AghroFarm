@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import Any, Awaitable, Callable
 
 from langgraph.graph import END, START, StateGraph
 
@@ -16,45 +17,106 @@ from app.agents.web import web_node
 from app.agents.writer import writer_node
 from app.state import KisanState
 
+# Keys every node returns as a *full copy* of the running list (base + its own entries).
+_LIST_KEYS = ("agents_run", "traces", "errors")
+
+NodeFn = Callable[[Any], Awaitable[dict[str, Any]]]
+
+
+def _merge_outputs(base: dict[str, Any], outputs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge outputs of nodes that ran concurrently from the same `base` state.
+
+    Each node returns `agents_run`/`traces`/`errors` as base + its own appended items, so a naive
+    dict.update() would drop every other node's entries. Instead we append only each node's *new*
+    items (in the given, deterministic order) and overlay all other keys.
+    """
+    merged: dict[str, Any] = {}
+    lists: dict[str, list[Any]] = {k: list(base.get(k) or []) for k in _LIST_KEYS}
+    sources_merged: list[dict[str, Any]] = list(base.get("sources") or [])
+    seen_urls: set[str] = {str(s.get("url") or "").strip() for s in sources_merged if isinstance(s, dict)}
+    for out in outputs:
+        for key, val in out.items():
+            if key in _LIST_KEYS:
+                lists[key].extend(list(val or [])[len(base.get(key) or []) :])
+            elif key == "sources":
+                for src in list(val or []):
+                    if not isinstance(src, dict):
+                        continue
+                    url = str(src.get("url") or "").strip()
+                    if url and url not in seen_urls:
+                        seen_urls.add(url)
+                        sources_merged.append(src)
+            else:
+                merged[key] = val
+    merged.update(lists)
+    if sources_merged:
+        merged["sources"] = sources_merged
+    return merged
+
+
+async def _weather_then_dependents(
+    state: dict[str, Any],
+    intents: list[str],
+    *,
+    run_doctor_after_weather: bool = False,
+) -> list[dict[str, Any]]:
+    """Weather first (crop advisor and weather-aware doctor use the forecast), then dependents."""
+    chain: dict[str, Any] = {}
+    working = dict(state)
+    if "weather" in intents or "crop" in intents:
+        w_out = await weather_node(working)  # type: ignore[arg-type]
+        chain.update(w_out)
+        working.update(w_out)
+    if "crop" in intents:
+        c_out = await crop_node(working)  # type: ignore[arg-type]
+        chain.update(c_out)
+        working.update(c_out)
+    if run_doctor_after_weather:
+        d_out = await doctor_node(working)  # type: ignore[arg-type]
+        chain.update(d_out)
+    return [chain]
+
 
 async def run_agents_node(state: KisanState) -> dict[str, Any]:
-    """Execute requested specialist agents in deterministic order.
+    """Run the requested specialist agents concurrently.
 
-    Weather and fertilizer run first (plain code). Crop advisor runs AFTER weather
-    so it can use the forecast. Crop doctor runs when a photo/pest intent is active.
+    Dependencies: crop advisor (and doctor when weather is also requested) need the weather forecast,
+    so they chain after weather_node; fertilizer, standalone doctor, and web research run in parallel.
+    Outputs are merged in a fixed order so traces/agents_run/sources stay deterministic.
     """
     intents = state.get("intents") or ["general"]
     has_photo = bool(state.get("photo_bytes"))
-    merged: dict[str, Any] = dict(state)
-    updates: dict[str, Any] = {}
+    wants_doctor = "doctor" in intents or has_photo
+    doctor_after_weather = wants_doctor and "weather" in intents
+    base: dict[str, Any] = dict(state)
+
+    tasks: list[Awaitable[list[dict[str, Any]]]] = []
 
     if "weather" in intents or "crop" in intents:
-        # Crop advisor runs after weather, so fetch weather for crop recommendations too.
-        w_out = await weather_node(merged)  # type: ignore[arg-type]
-        merged.update(w_out)
-        updates.update(w_out)
+        tasks.append(
+            _weather_then_dependents(
+                base,
+                list(intents),
+                run_doctor_after_weather=doctor_after_weather,
+            )
+        )
+
+    async def _single(fn: NodeFn) -> list[dict[str, Any]]:
+        return [await fn(base)]
 
     if "fertilizer" in intents:
-        f_out = await fertilizer_node(merged)  # type: ignore[arg-type]
-        merged.update(f_out)
-        updates.update(f_out)
-
-    if "crop" in intents:
-        c_out = await crop_node(merged)  # type: ignore[arg-type]
-        merged.update(c_out)
-        updates.update(c_out)
-
-    if "doctor" in intents or has_photo:
-        d_out = await doctor_node(merged)  # type: ignore[arg-type]
-        merged.update(d_out)
-        updates.update(d_out)
-
+        tasks.append(_single(fertilizer_node))  # type: ignore[arg-type]
+    if wants_doctor and not doctor_after_weather:
+        tasks.append(_single(doctor_node))  # type: ignore[arg-type]
     if "web_research" in intents:
-        web_out = await web_node(merged)  # type: ignore[arg-type]
-        merged.update(web_out)
-        updates.update(web_out)
+        tasks.append(_single(web_node))  # type: ignore[arg-type]
 
-    return updates
+    if not tasks:
+        return {}
+
+    results = await asyncio.gather(*tasks)
+    flat = [out for group in results for out in group]
+    return _merge_outputs(base, flat)
 
 
 def build_graph():

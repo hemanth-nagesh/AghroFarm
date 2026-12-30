@@ -20,7 +20,14 @@ OWM_FORECAST_URL = "https://api.openweathermap.org/data/2.5/forecast"
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 
-PREFERRED_STATES = ("karnataka",)
+PREFERRED_STATES = ("karnataka", "andhra pradesh", "telangana")
+
+
+def _state_rank(state: str) -> int:
+    s = (state or "").strip().lower()
+    if s in PREFERRED_STATES:
+        return len(PREFERRED_STATES) - PREFERRED_STATES.index(s)
+    return 0
 
 
 def _hour_bucket(hour: int) -> str:
@@ -139,11 +146,7 @@ def group_forecast_by_ist_date(forecast_json: dict[str, Any]) -> list[dict[str, 
 
 
 def _pick_best_geo_item(items: list[dict[str, Any]]) -> dict[str, Any]:
-    for item in items:
-        state = (item.get("state") or "").strip().lower()
-        if state in PREFERRED_STATES:
-            return item
-    return items[0]
+    return max(items, key=lambda item: _state_rank(item.get("state") or ""))
 
 
 async def _nominatim_search(query: str) -> Optional[dict[str, Any]]:
@@ -164,8 +167,7 @@ async def _nominatim_search(query: str) -> Optional[dict[str, Any]]:
 
         def _score(it: dict[str, Any]) -> int:
             addr = it.get("address") or {}
-            st = (addr.get("state") or "").lower()
-            return 1 if st in PREFERRED_STATES else 0
+            return _state_rank(addr.get("state") or "")
 
         top = max(items, key=_score)
         addr = top.get("address") or {}

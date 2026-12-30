@@ -7,8 +7,9 @@ import base64
 import logging
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,11 +22,14 @@ from app.config import get_settings
 from app.db.pool import check_db_health, close_pool, init_pool
 from app.db.queries import (
     create_request,
+    get_conversation_history,
     get_farm_profile,
     get_recent_conversation,
     get_trace,
     insert_doc_chunk,
     insert_trace_logs,
+    prune_expired_cache,
+    prune_old_traces,
     upsert_farm_profile,
 )
 from app.graph import kisan_graph
@@ -33,19 +37,59 @@ from app.services.gemini import embed_text
 from app.services.gnani import stt, tts_stream_mp3, tts_with_cache
 from app.services.http_client import close_shared_http_client
 from app.services.openweather import reverse_geocode
-from app.services.streaming import format_sse, stream_kisan_response
+from app.services.streaming import format_sse, get_global_tts_semaphore, stream_kisan_response
+from app.utils.ui_cards import build_ui_cards
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+LANG_CODES = {"te": "te-IN", "kn": "kn-IN"}
+STT_FAIL_MSG_TE = "మీ గొంతును అర్థం చేసుకోలేకపోయాను. దయచేసి నిశ్శబ్దంగా ఉన్న చోట నుండి మళ్లీ మాట్లాడండి లేదా టైప్ చేసి పంపండి."
+EMPTY_SPEECH_MSG_TE = "మీ గొంతు వినిపించలేదు. దయచేసి మళ్లీ మాట్లాడండి."
+NO_INPUT_MSG_TE = "దయచేసి ప్రశ్న మాట్లాడండి, టైప్ చేయండి, లేదా పంట ఫోటో పంపండి."
+
+
+def _cfg_int(settings: Any, name: str, default: int) -> int:
+    """Read an int setting defensively (tolerates partially-mocked settings objects)."""
+    val = getattr(settings, name, default)
+    return val if isinstance(val, int) and not isinstance(val, bool) else default
+
+
+def _norm_lang(lang: Optional[str]) -> str:
+    return "kn" if (lang or "").strip().lower().startswith("kn") else "te"
+
+
 # Simple per-IP sliding-window rate limiter to protect API keys on the public Render URL
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_RATE_SWEEP_EVERY = 200
+_rate_calls = 0
+
+
+def _client_ip(request: Request, settings: Any = None) -> str:
+    """Real client IP: behind N trusted proxy hops, take the Nth entry from the right of X-Forwarded-For."""
+    settings = settings or get_settings()
+    direct = request.client.host if request.client else "unknown"
+    hops = _cfg_int(settings, "TRUSTED_PROXY_HOPS", 1)
+    if hops <= 0:
+        return direct
+    parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    if not parts:
+        return direct
+    return parts[-hops] if len(parts) >= hops else parts[0]
 
 
 def _check_rate_limit(client_ip: str) -> None:
+    global _rate_calls
     settings = get_settings()
     now = time.monotonic()
     window = settings.RATE_LIMIT_WINDOW_SECONDS
+
+    _rate_calls += 1
+    if _rate_calls % _RATE_SWEEP_EVERY == 0:
+        # Evict idle clients so the dict can't grow without bound.
+        for ip in [k for k, b in _rate_buckets.items() if not b or now - b[-1] > window]:
+            _rate_buckets.pop(ip, None)
+
     bucket = _rate_buckets[client_ip]
     while bucket and now - bucket[0] > window:
         bucket.popleft()
@@ -55,6 +99,37 @@ def _check_rate_limit(client_ip: str) -> None:
             detail="చాలా ఎక్కువ ప్రశ్నలు పంపారు. దయచేసి కొద్దిసేపటి తర్వాత మళ్లీ ప్రయత్నించండి.",
         )
     bucket.append(now)
+
+
+async def _read_inputs(
+    settings: Any,
+    text: Optional[str],
+    audio: Optional[UploadFile],
+    photo: Optional[UploadFile],
+) -> tuple[str, Optional[bytes], Optional[bytes], Optional[str]]:
+    """Validate and read text/audio/photo form inputs (shared by every /ask* route)."""
+    transcript = (text or "").strip()
+    if len(transcript) > settings.MAX_TEXT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"ప్రశ్న చాలా పెద్దదిగా ఉంది (గరిష్ఠం {settings.MAX_TEXT_CHARS} అక్షరాలు).",
+        )
+    wav_bytes: Optional[bytes] = None
+    if audio is not None:
+        raw_audio = await audio.read()
+        if len(raw_audio) > settings.MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="ఆడియో ఫైల్ పరిమాణం చాలా పెద్దదిగా ఉంది (30 సెకన్ల లోపు పంపండి).")
+        wav_bytes = raw_audio or None
+    photo_bytes: Optional[bytes] = None
+    photo_mime: Optional[str] = None
+    if photo is not None:
+        raw_photo = await photo.read()
+        if len(raw_photo) > settings.MAX_PHOTO_BYTES:
+            raise HTTPException(status_code=413, detail="ఫోటో పరిమాణం చాలా పెద్దదిగా ఉంది (2MB లోపు పంపండి).")
+        if raw_photo:
+            photo_bytes = raw_photo
+            photo_mime = photo.content_type or "image/jpeg"
+    return transcript, wav_bytes, photo_bytes, photo_mime
 
 
 def _validate_uuid(value: str, label: str = "id") -> str:
@@ -76,18 +151,91 @@ class FarmProfileUpdate(BaseModel):
     water: Optional[str] = Field(default=None, max_length=80)
 
 
+async def _housekeeping_loop() -> None:
+    """Periodically prune old traces/requests and expired api_cache rows (Supabase free-tier hygiene)."""
+    settings = get_settings()
+    interval = max(600, _cfg_int(settings, "HOUSEKEEPING_INTERVAL_SECONDS", 6 * 3600))
+    days = max(1, _cfg_int(settings, "TRACE_RETENTION_DAYS", 30))
+    while True:
+        try:
+            old = await prune_old_traces(days)
+            expired = await prune_expired_cache()
+            logger.info("Housekeeping: pruned %d old requests, %d expired cache rows.", old, expired)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Housekeeping run failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
         await init_pool()
     except Exception as exc:
         logger.error("Failed to initialize database pool on startup: %s", exc)
+    housekeeping = asyncio.create_task(_housekeeping_loop())
     yield
+    housekeeping.cancel()
+    await asyncio.gather(housekeeping, return_exceptions=True)
     await close_shared_http_client()
     await close_pool()
 
 
 _bg_tasks: set[asyncio.Task[Any]] = set()
+_history_cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+_HISTORY_CACHE_MAX_SESSIONS = 500
+_HISTORY_CACHE_MAX_TURNS = 6
+
+
+def _remember_turn(
+    sid: Optional[str],
+    human: str,
+    ai: str,
+    agents: Optional[list[str]] = None,
+) -> None:
+    """Write-through bounded LRU session history cache so rapid follow-ups never miss a turn."""
+    if not sid:
+        return
+    clean_h = (human or "").strip()
+    clean_a = (ai or "").strip()
+    if not clean_h or not clean_a:
+        return
+    entry: dict[str, Any] = {
+        "human": clean_h,
+        "ai": clean_a,
+        "agents": list(agents or []),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    turns = _history_cache.get(sid)
+    if turns is None:
+        turns = []
+        _history_cache[sid] = turns
+    turns.append(entry)
+    if len(turns) > _HISTORY_CACHE_MAX_TURNS:
+        del turns[:-_HISTORY_CACHE_MAX_TURNS]
+    _history_cache.move_to_end(sid)
+    while len(_history_cache) > _HISTORY_CACHE_MAX_SESSIONS:
+        _history_cache.popitem(last=False)
+
+
+def _track_bg_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+async def _persist_request_safe(
+    sid: Optional[str],
+    transcript: str,
+    answer: str,
+    agents_run: list[str],
+    request_id: str,
+) -> None:
+    try:
+        await create_request(sid, transcript, answer, agents_run, request_id=request_id)
+    except Exception as exc:
+        logger.warning("Failed to persist request %s: %s", request_id, exc)
 
 
 async def _maybe_ingest_web_kb(
@@ -137,20 +285,22 @@ def _spawn_bg_persist(
     *,
     web_result: Optional[dict[str, Any]] = None,
     safety_passed: bool = True,
+    req_persist_task: Optional[asyncio.Task[Any]] = None,
 ) -> None:
     """Persist request, trace logs, and eligible web KB chunks off the critical response path."""
 
     async def _job() -> None:
         try:
-            await create_request(sid, transcript, answer, agents_run, request_id=request_id)
+            if req_persist_task is not None:
+                await req_persist_task
+            else:
+                await create_request(sid, transcript, answer, agents_run, request_id=request_id)
             await insert_trace_logs(request_id, all_traces)
         except Exception as exc:
             logger.warning("Failed to persist request/trace_log: %s", exc)
         await _maybe_ingest_web_kb(transcript, answer, web_result, safety_passed)
 
-    task = asyncio.create_task(_job())
-    _bg_tasks.add(task)
-    task.add_done_callback(_bg_tasks.discard)
+    _track_bg_task(asyncio.create_task(_job()))
 
 
 app = FastAPI(title="Kisan Voice API", version="0.1.0", lifespan=lifespan)
@@ -161,10 +311,12 @@ api = APIRouter()
 async def health() -> dict[str, Any]:
     settings = get_settings()
     db_ok, db_error = await check_db_health()
+    if not db_ok:
+        # Details stay in server logs; the public endpoint only reports a boolean.
+        logger.warning("Health check: database unavailable: %s", db_error)
     return {
         "status": "ok" if db_ok else "degraded",
         "database_connected": db_ok,
-        "database_error": db_error,
         "missing_env_keys": settings.missing_keys(),
     }
 
@@ -181,6 +333,29 @@ async def write_profile(session_id: str, payload: FarmProfileUpdate) -> dict[str
     sid = _validate_uuid(session_id, "session_id")
     data = payload.model_dump(exclude_unset=True)
     return await upsert_farm_profile(sid, data)
+
+
+@api.get("/history/{session_id}")
+async def read_history(session_id: str, limit: int = 20) -> dict[str, Any]:
+    """Recent answered turns for a session so the chat can be restored after a page reload."""
+    sid = _validate_uuid(session_id, "session_id")
+    try:
+        rows = await get_conversation_history(sid, limit=limit)
+    except Exception as exc:
+        logger.warning("Failed to load history for %s: %s", sid, exc)
+        rows = []
+    return {
+        "session_id": sid,
+        "turns": [
+            {
+                "id": r.get("id"),
+                "transcript": r.get("transcript"),
+                "answer": r.get("answer"),
+                "created_at": r.get("created_at"),
+            }
+            for r in rows
+        ],
+    }
 
 
 @api.get("/trace/{request_id}")
@@ -208,12 +383,14 @@ async def ask(
     district: Optional[str] = Form(default=None),
     lat: Optional[float] = Form(default=None),
     lon: Optional[float] = Form(default=None),
+    lang: Optional[str] = Form(default=None),
     audio: Optional[UploadFile] = File(default=None),
     photo: Optional[UploadFile] = File(default=None),
 ) -> dict[str, Any]:
     settings = get_settings()
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    _check_rate_limit(_client_ip(request, settings))
+    lang = _norm_lang(lang)
+    lang_code = LANG_CODES[lang]
 
     request_id = str(uuid.uuid4())
     sid: Optional[str] = None
@@ -221,82 +398,59 @@ async def ask(
         sid = _validate_uuid(session_id, "session_id")
 
     traces: list[dict[str, Any]] = []
-    transcript = (text or "").strip()
-    if len(transcript) > settings.MAX_TEXT_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"ప్రశ్న చాలా పెద్దదిగా ఉంది (గరిష్ఠం {settings.MAX_TEXT_CHARS} అక్షరాలు).",
-        )
+    transcript, wav_bytes, photo_bytes, photo_mime = await _read_inputs(settings, text, audio, photo)
 
     # 1. Audio STT via Gnani if WAV uploaded
-    if audio is not None:
-        wav_bytes = await audio.read()
-        if len(wav_bytes) > settings.MAX_AUDIO_BYTES:
-            raise HTTPException(status_code=413, detail="ఆడియో ఫైల్ పరిమాణం చాలా పెద్దదిగా ఉంది (30 సెకన్ల లోపు పంపండి).")
-        if wav_bytes:
-            t0 = time.perf_counter()
-            stt_err: Optional[str] = None
-            try:
-                transcript = await stt(wav_bytes, language_code="te-IN")
-            except Exception as exc:
-                stt_err = str(exc)
-                logger.warning("STT failed: %s", exc)
-                traces.append(
-                    {
-                        "step": "stt",
-                        "model": settings.GNANI_STT_MODEL,
-                        "latency_ms": int((time.perf_counter() - t0) * 1000),
-                        "error": stt_err,
-                    }
-                )
-                return {
-                    "request_id": request_id,
-                    "session_id": sid,
-                    "transcript": "",
-                    "answer": "మీ గొంతును అర్థం చేసుకోలేకపోయాను. దయచేసి నిశ్శబ్దంగా ఉన్న చోట నుండి మళ్లీ మాట్లాడండి లేదా టైప్ చేసి పంపండి.",
-                    "speech_te": "",
-                    "audio_base64": None,
-                    "audio_content_type": None,
-                    "agents": [],
-                    "safety_passed": True,
-                    "traces": traces,
-                    "error": "stt_failed",
-                }
+    if wav_bytes:
+        t0 = time.perf_counter()
+        stt_err: Optional[str] = None
+        try:
+            transcript = await stt(wav_bytes, language_code=lang_code)
+        except Exception as exc:
+            stt_err = str(exc)
+            logger.warning("STT failed: %s", exc)
             traces.append(
                 {
                     "step": "stt",
                     "model": settings.GNANI_STT_MODEL,
                     "latency_ms": int((time.perf_counter() - t0) * 1000),
-                    "error": None,
+                    "error": stt_err,
                 }
             )
-
-    # 2. Optional photo
-    photo_bytes: Optional[bytes] = None
-    photo_mime: Optional[str] = None
-    if photo is not None:
-        photo_bytes = await photo.read()
-        if len(photo_bytes) > settings.MAX_PHOTO_BYTES:
-            raise HTTPException(status_code=413, detail="ఫోటో పరిమాణం చాలా పెద్దదిగా ఉంది (2MB లోపు పంపండి).")
-        photo_mime = photo.content_type or "image/jpeg"
-        if not photo_bytes:
-            photo_bytes = None
+            return {
+                "request_id": request_id,
+                "session_id": sid,
+                "transcript": "",
+                "answer": STT_FAIL_MSG_TE,
+                "speech_te": "",
+                "audio_base64": None,
+                "audio_content_type": None,
+                "agents": [],
+                "safety_passed": True,
+                "traces": traces,
+                "error": "stt_failed",
+            }
+        traces.append(
+            {
+                "step": "stt",
+                "model": settings.GNANI_STT_MODEL,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "error": None,
+            }
+        )
 
     if not transcript and not photo_bytes:
-        raise HTTPException(status_code=400, detail="దయచేసి ప్రశ్న మాట్లాడండి, టైప్ చేయండి, లేదా పంట ఫోటో పంపండి.")
+        raise HTTPException(status_code=400, detail=NO_INPUT_MSG_TE)
 
-    # 3. Load saved farm profile & last 3 conversation pairs (human + AI)
+    # 3. Load saved farm profile & recent conversation history (cache-backed)
     profile: dict[str, Any] = {}
-    history: list[dict[str, str]] = []
+    history: list[dict[str, Any]] = []
     if sid:
         try:
             profile = await get_farm_profile(sid) or {}
         except Exception as exc:
             logger.warning("Failed to load profile for %s: %s", sid, exc)
-        try:
-            history = await get_recent_conversation(sid, limit=3)
-        except Exception as exc:
-            logger.warning("Failed to load recent history for %s: %s", sid, exc)
+        history = await _load_history_safe(sid)
     if village:
         profile["village"] = village.strip()
     if district:
@@ -312,6 +466,7 @@ async def ask(
     initial_state: dict[str, Any] = {
         "request_id": request_id,
         "session_id": sid,
+        "lang": lang,
         "transcript": transcript,
         "photo_bytes": photo_bytes,
         "photo_mime": photo_mime,
@@ -330,6 +485,8 @@ async def ask(
     safety_passed = bool(final_state.get("safety_passed", True))
     sources = list(final_state.get("sources") or [])
     web_result = final_state.get("web_result")
+    cards = build_ui_cards(final_state)
+    _remember_turn(sid, transcript, display_te, agents_run)
 
     # 5. Synthesize speech via Gnani TTS (never drop text answer if TTS fails)
     audio_b64: Optional[str] = None
@@ -338,7 +495,7 @@ async def ask(
         t0 = time.perf_counter()
         tts_err: Optional[str] = None
         try:
-            audio_bytes, audio_ctype, cache_hit = await tts_with_cache(speech_te, language="te-IN")
+            audio_bytes, audio_ctype, cache_hit = await tts_with_cache(speech_te, language=lang_code)
             audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
             all_traces.append(
                 {
@@ -383,6 +540,7 @@ async def ask(
         "agents": agents_run,
         "safety_passed": safety_passed,
         "sources": sources,
+        "cards": cards,
         "traces": all_traces,
         "followup": bool(final_state.get("followup_question_te")),
     }
@@ -421,43 +579,21 @@ async def ask_stream(
     district: Optional[str] = Form(default=None),
     lat: Optional[float] = Form(default=None),
     lon: Optional[float] = Form(default=None),
+    lang: Optional[str] = Form(default=None),
     audio: Optional[UploadFile] = File(default=None),
     photo: Optional[UploadFile] = File(default=None),
 ) -> StreamingResponse:
     settings = get_settings()
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    _check_rate_limit(_client_ip(request, settings))
+    lang = _norm_lang(lang)
+    lang_code = LANG_CODES[lang]
 
     request_id = str(uuid.uuid4())
     sid: Optional[str] = _validate_uuid(session_id, "session_id") if session_id else None
 
-    transcript = (text or "").strip()
-    if len(transcript) > settings.MAX_TEXT_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"ప్రశ్న చాలా పెద్దదిగా ఉంది (గరిష్ఠం {settings.MAX_TEXT_CHARS} అక్షరాలు).",
-        )
-
-    wav_bytes: Optional[bytes] = None
-    if audio is not None:
-        raw_audio = await audio.read()
-        if len(raw_audio) > settings.MAX_AUDIO_BYTES:
-            raise HTTPException(status_code=413, detail="ఆడియో ఫైల్ పరిమాణం చాలా పెద్దదిగా ఉంది (30 సెకన్ల లోపు పంపండి).")
-        if raw_audio:
-            wav_bytes = raw_audio
-
-    photo_bytes: Optional[bytes] = None
-    photo_mime: Optional[str] = None
-    if photo is not None:
-        raw_photo = await photo.read()
-        if len(raw_photo) > settings.MAX_PHOTO_BYTES:
-            raise HTTPException(status_code=413, detail="ఫోటో పరిమాణం చాలా పెద్దదిగా ఉంది (2MB లోపు పంపండి).")
-        if raw_photo:
-            photo_bytes = raw_photo
-            photo_mime = photo.content_type or "image/jpeg"
-
+    transcript, wav_bytes, photo_bytes, photo_mime = await _read_inputs(settings, text, audio, photo)
     if not transcript and not wav_bytes and not photo_bytes:
-        raise HTTPException(status_code=400, detail="దయచేసి ప్రశ్న మాట్లాడండి, టైప్ చేయండి, లేదా పంట ఫోటో పంపండి.")
+        raise HTTPException(status_code=400, detail=NO_INPUT_MSG_TE)
 
     async def _sse_generator():
         nonlocal transcript
@@ -469,7 +605,7 @@ async def ask_stream(
             yield format_sse({"type": "status", "stage": "transcribing"})
             t0 = time.perf_counter()
             try:
-                transcript = await stt(wav_bytes, language_code="te-IN")
+                transcript = await stt(wav_bytes, language_code=lang_code)
             except Exception as exc:
                 stt_err = str(exc)
                 logger.warning("STT failed (stream): %s", exc)
@@ -481,7 +617,7 @@ async def ask_stream(
                         "error": stt_err,
                     }
                 )
-                fail_msg = "మీ గొంతును అర్థం చేసుకోలేకపోయాను. దయచేసి నిశ్శబ్దంగా ఉన్న చోట నుండి మళ్లీ మాట్లాడండి లేదా టైప్ చేసి పంపండి."
+                fail_msg = STT_FAIL_MSG_TE
                 yield format_sse({"type": "text_delta", "seq": 0, "delta": fail_msg})
                 yield format_sse(
                     {
@@ -509,7 +645,7 @@ async def ask_stream(
             )
 
         if not transcript and not photo_bytes:
-            empty_msg = "మీ గొంతు వినిపించలేదు. దయచేసి మళ్లీ మాట్లాడండి."
+            empty_msg = EMPTY_SPEECH_MSG_TE
             yield format_sse({"type": "text_delta", "seq": 0, "delta": empty_msg})
             yield format_sse(
                 {
@@ -528,15 +664,11 @@ async def ask_stream(
             return
 
         profile = await _load_profile_with_overrides(sid, village, district, lat, lon)
-        history: list[dict[str, str]] = []
-        if sid:
-            try:
-                history = await get_recent_conversation(sid, limit=3)
-            except Exception as exc:
-                logger.warning("Failed to load recent history for %s: %s", sid, exc)
+        history = await _load_history_safe(sid)
         initial_state: dict[str, Any] = {
             "request_id": request_id,
             "session_id": sid,
+            "lang": lang,
             "transcript": transcript,
             "photo_bytes": photo_bytes,
             "photo_mime": photo_mime,
@@ -549,6 +681,7 @@ async def ask_stream(
 
         async def _persist(final_result: dict[str, Any], agents_run: list[str], all_traces: list[dict[str, Any]]) -> None:
             answer_txt = final_result.get("display_te") or ""
+            _remember_turn(sid, transcript, answer_txt, agents_run)
             await create_request(
                 sid,
                 transcript,
@@ -578,14 +711,24 @@ async def ask_stream(
     )
 
 
-async def _load_history_safe(sid: Optional[str]) -> list[dict[str, str]]:
+async def _load_history_safe(sid: Optional[str], limit: int = 5) -> list[dict[str, Any]]:
     if not sid:
         return []
+    cached = _history_cache.get(sid)
+    if cached:
+        _history_cache.move_to_end(sid)
+        return list(cached[-limit:])
     try:
-        return await get_recent_conversation(sid, limit=3)
+        rows = await get_recent_conversation(sid, limit=limit)
     except Exception as exc:
         logger.warning("Failed to load recent history for %s: %s", sid, exc)
         return []
+    if rows:
+        _history_cache[sid] = list(rows[-_HISTORY_CACHE_MAX_TURNS:])
+        _history_cache.move_to_end(sid)
+        while len(_history_cache) > _HISTORY_CACHE_MAX_SESSIONS:
+            _history_cache.popitem(last=False)
+    return list(rows[-limit:])
 
 
 @api.post("/ask/fast")
@@ -597,6 +740,7 @@ async def ask_fast(
     district: Optional[str] = Form(default=None),
     lat: Optional[float] = Form(default=None),
     lon: Optional[float] = Form(default=None),
+    lang: Optional[str] = Form(default=None),
     audio: Optional[UploadFile] = File(default=None),
     photo: Optional[UploadFile] = File(default=None),
 ) -> StreamingResponse:
@@ -607,39 +751,16 @@ async def ask_fast(
     4) done event (DB writes run off critical path)
     """
     settings = get_settings()
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    _check_rate_limit(_client_ip(request, settings))
+    lang = _norm_lang(lang)
+    lang_code = LANG_CODES[lang]
 
     request_id = str(uuid.uuid4())
     sid: Optional[str] = _validate_uuid(session_id, "session_id") if session_id else None
 
-    transcript = (text or "").strip()
-    if len(transcript) > settings.MAX_TEXT_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"ప్రశ్న చాలా పెద్దదిగా ఉంది (గరిష్ఠం {settings.MAX_TEXT_CHARS} అక్షరాలు).",
-        )
-
-    wav_bytes: Optional[bytes] = None
-    if audio is not None:
-        raw_audio = await audio.read()
-        if len(raw_audio) > settings.MAX_AUDIO_BYTES:
-            raise HTTPException(status_code=413, detail="ఆడియో ఫైల్ పరిమాణం చాలా పెద్దదిగా ఉంది (30 సెకన్ల లోపు పంపండి).")
-        if raw_audio:
-            wav_bytes = raw_audio
-
-    photo_bytes: Optional[bytes] = None
-    photo_mime: Optional[str] = None
-    if photo is not None:
-        raw_photo = await photo.read()
-        if len(raw_photo) > settings.MAX_PHOTO_BYTES:
-            raise HTTPException(status_code=413, detail="ఫోటో పరిమాణం చాలా పెద్దదిగా ఉంది (2MB లోపు పంపండి).")
-        if raw_photo:
-            photo_bytes = raw_photo
-            photo_mime = photo.content_type or "image/jpeg"
-
+    transcript, wav_bytes, photo_bytes, photo_mime = await _read_inputs(settings, text, audio, photo)
     if not transcript and not wav_bytes and not photo_bytes:
-        raise HTTPException(status_code=400, detail="దయచేసి ప్రశ్న మాట్లాడండి, టైప్ చేయండి, లేదా పంట ఫోటో పంపండి.")
+        raise HTTPException(status_code=400, detail=NO_INPUT_MSG_TE)
 
     async def _fast_sse():
         nonlocal transcript
@@ -654,7 +775,7 @@ async def ask_fast(
             yield format_sse({"type": "status", "stage": "transcribing"})
             t0 = time.perf_counter()
             try:
-                transcript = await stt(wav_bytes, language_code="te-IN")
+                transcript = await stt(wav_bytes, language_code=lang_code)
             except Exception as exc:
                 stt_err = str(exc)
                 logger.warning("STT failed (fast): %s", exc)
@@ -668,7 +789,7 @@ async def ask_fast(
                 )
                 profile_task.cancel()
                 history_task.cancel()
-                fail_msg = "మీ గొంతును అర్థం చేసుకోలేకపోయాను. దయచేసి నిశ్శబ్దంగా ఉన్న చోట నుండి మళ్లీ మాట్లాడండి లేదా టైప్ చేసి పంపండి."
+                fail_msg = STT_FAIL_MSG_TE
                 yield format_sse({"type": "answer", "answer": fail_msg, "speech_te": "", "agents": [], "safety_passed": True, "followup": False})
                 yield format_sse({"type": "done", "request_id": request_id, "session_id": sid, "transcript": "", "answer": fail_msg, "traces": traces, "error": "stt_failed"})
                 return
@@ -684,7 +805,7 @@ async def ask_fast(
         if not transcript and not photo_bytes:
             profile_task.cancel()
             history_task.cancel()
-            empty_msg = "మీ గొంతు వినిపించలేదు. దయచేసి మళ్లీ మాట్లాడండి."
+            empty_msg = EMPTY_SPEECH_MSG_TE
             yield format_sse({"type": "answer", "answer": empty_msg, "speech_te": "", "agents": [], "safety_passed": True, "followup": False})
             yield format_sse({"type": "done", "request_id": request_id, "session_id": sid, "transcript": "", "answer": empty_msg, "traces": traces})
             return
@@ -698,6 +819,7 @@ async def ask_fast(
         initial_state: dict[str, Any] = {
             "request_id": request_id,
             "session_id": sid,
+            "lang": lang,
             "transcript": transcript,
             "photo_bytes": photo_bytes,
             "photo_mime": photo_mime,
@@ -717,6 +839,13 @@ async def ask_fast(
         followup = bool(final_state.get("followup_question_te"))
         sources = list(final_state.get("sources") or [])
         web_result = final_state.get("web_result")
+        cards = build_ui_cards(final_state)
+
+        # Update in-memory history and kick off DB insert BEFORE TTS streaming so aborting audio never drops context.
+        _remember_turn(sid, transcript, display_te, agents_run)
+        req_persist_task = _track_bg_task(
+            asyncio.create_task(_persist_request_safe(sid, transcript, display_te, agents_run, request_id))
+        )
 
         # Emit full clean answer text IMMEDIATELY before TTS starts
         yield format_sse(
@@ -728,6 +857,7 @@ async def ask_fast(
                 "safety_passed": safety_passed,
                 "followup": followup,
                 "sources": sources,
+                "cards": cards,
             }
         )
 
@@ -736,17 +866,22 @@ async def ask_fast(
             t0 = time.perf_counter()
             chunk_index = 0
             tts_err: Optional[str] = None
+            # Only fixed/short utterances (follow-ups, safety refusals, greetings) are worth caching;
+            # unique LLM answers would just add a Storage round-trip and fill the free tier.
+            cache_ok = followup or (not safety_passed) or len(speech_te) <= _cfg_int(settings, "TTS_CACHE_MAX_CHARS", 160)
             try:
-                async for mp3_chunk in tts_stream_mp3(speech_te, language="te-IN"):
-                    yield format_sse(
-                        {
-                            "type": "audio_chunk",
-                            "chunk_index": chunk_index,
-                            "content_type": "audio/mpeg",
-                            "mp3_base64": base64.b64encode(mp3_chunk).decode("ascii"),
-                        }
-                    )
-                    chunk_index += 1
+                # Gnani allows 1 active TTS request: queue behind other in-flight requests instead of 429-ing.
+                async with get_global_tts_semaphore():
+                    async for mp3_chunk in tts_stream_mp3(speech_te, language=lang_code, use_cache=cache_ok):
+                        yield format_sse(
+                            {
+                                "type": "audio_chunk",
+                                "chunk_index": chunk_index,
+                                "content_type": "audio/mpeg",
+                                "mp3_base64": base64.b64encode(mp3_chunk).decode("ascii"),
+                            }
+                        )
+                        chunk_index += 1
             except Exception as exc:
                 tts_err = str(exc)
                 logger.warning("MP3 SSE TTS failed (text already delivered): %s", exc)
@@ -769,6 +904,7 @@ async def ask_fast(
             all_traces,
             web_result=web_result,
             safety_passed=safety_passed,
+            req_persist_task=req_persist_task,
         )
 
         yield format_sse(
@@ -783,6 +919,7 @@ async def ask_fast(
                 "safety_passed": safety_passed,
                 "followup": followup,
                 "sources": sources,
+                "cards": cards,
                 "traces": all_traces,
             }
         )

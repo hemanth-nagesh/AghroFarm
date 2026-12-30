@@ -69,6 +69,12 @@ class Settings(BaseModel):
     LLM_TIMEOUT_SECONDS: float = 25.0
     HTTP_TIMEOUT_SECONDS: float = 20.0
     TTS_CACHE_BUCKET: str = "tts-cache"
+    # Number of reverse-proxy hops in front of the app (Render = 1). Used to pick the real client IP
+    # from X-Forwarded-For; set 0 to ignore the header entirely.
+    TRUSTED_PROXY_HOPS: int = 1
+    TTS_CACHE_MAX_CHARS: int = 160  # only cache short/reusable utterances in Supabase Storage
+    HOUSEKEEPING_INTERVAL_SECONDS: int = 6 * 3600
+    TRACE_RETENTION_DAYS: int = 30
 
     @classmethod
     def from_env(cls, *, strict: bool = False) -> "Settings":
@@ -94,6 +100,9 @@ class Settings(BaseModel):
             "DATABASE_URL": os.getenv("DATABASE_URL", "").strip(),
             "SUPABASE_URL": os.getenv("SUPABASE_URL", "").strip(),
             "SUPABASE_SERVICE_ROLE_KEY": os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip(),
+            "TRUSTED_PROXY_HOPS": int(os.getenv("TRUSTED_PROXY_HOPS", "1").strip() or "1"),
+            "TTS_CACHE_MAX_CHARS": int(os.getenv("TTS_CACHE_MAX_CHARS", "160").strip() or "160"),
+            "TRACE_RETENTION_DAYS": int(os.getenv("TRACE_RETENTION_DAYS", "30").strip() or "30"),
         }
         settings = cls(**values)
         if strict:

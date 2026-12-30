@@ -16,6 +16,7 @@ class KisanState(TypedDict, total=False):
     request_id: str
     session_id: Optional[str]
     transcript: str
+    lang: str  # reply/speech language: "te" (default) or "kn"
     photo_bytes: Optional[bytes]
     photo_mime: Optional[str]
     profile: dict[str, Any]

@@ -392,9 +392,9 @@ async def test_writer_outputs_clean_display_and_tagged_speech():
             '"speech_te": "<clears throat> నమస్కారం! <giggle> <Unknown> ఈరోజు వాతావరణం చాలా బాగుంది. <sniffles> జాగ్రత్త."}'
         )
     )
-    history_5 = [
+    history_7 = [
         {"human": f"Q{i}", "ai": f"A{i}"}
-        for i in range(1, 6)
+        for i in range(1, 8)
     ]
     with (
         patch("app.agents.writer.llm", new=mock_llm),
@@ -405,7 +405,7 @@ async def test_writer_outputs_clean_display_and_tagged_speech():
         out = await writer_node(
             {
                 "transcript": "నమస్కారం",
-                "history": history_5,
+                "history": history_7,
                 "agents_run": [],
                 "traces": [],
                 "errors": [],
@@ -416,9 +416,10 @@ async def test_writer_outputs_clean_display_and_tagged_speech():
     for tag in ALLOWED_AUDIO_TAGS:
         assert tag in sys_inst
     prompt_sent = mock_llm.call_args.args[0]
-    # Only the last 3 pairs (Q3/A3, Q4/A4, Q5/A5) should be sent
+    # Only the last 5 pairs (Q3..Q7) should be sent
     assert "Q1" not in prompt_sent and "Q2" not in prompt_sent
-    assert "Q3" in prompt_sent and "Q4" in prompt_sent and "Q5" in prompt_sent
+    for i in range(3, 8):
+        assert f"Q{i}" in prompt_sent
     assert "<" not in out["display_te"]
     assert "<Clears throat>" in out["speech_te"]
     assert "<Giggle>" in out["speech_te"]
@@ -431,7 +432,7 @@ async def test_router_includes_max_three_history_pairs():
     from app.agents.router import router_node
 
     mock_llm = AsyncMock(return_value='{"intents": ["weather"], "timeframe": "tomorrow"}')
-    history_5 = [{"human": f"TurnH{i}", "ai": f"TurnA{i}"} for i in range(1, 6)]
+    history_6 = [{"human": f"TurnH{i}", "ai": f"TurnA{i}"} for i in range(1, 7)]
     with (
         patch("app.agents.router.llm", new=mock_llm),
         patch("app.agents.router.get_settings") as mock_settings,
@@ -441,7 +442,7 @@ async def test_router_includes_max_three_history_pairs():
         await router_node(
             {
                 "transcript": "మరి రేపు?",
-                "history": history_5,
+                "history": history_6,
                 "agents_run": [],
                 "traces": [],
                 "errors": [],
@@ -450,4 +451,5 @@ async def test_router_includes_max_three_history_pairs():
 
     prompt_sent = mock_llm.call_args.args[0]
     assert "TurnH1" not in prompt_sent and "TurnH2" not in prompt_sent
-    assert "TurnH3" in prompt_sent and "TurnH4" in prompt_sent and "TurnH5" in prompt_sent
+    for i in range(3, 7):
+        assert f"TurnH{i}" in prompt_sent

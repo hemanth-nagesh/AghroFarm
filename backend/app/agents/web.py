@@ -160,6 +160,7 @@ async def build_search_queries(
     commodity: Optional[str] = None,
     location: Optional[str] = None,
     freshness: Optional[str] = None,
+    history: Optional[list[dict[str, Any]]] = None,
 ) -> list[str]:
     """Rewrite a Telugu/Kannada/English farmer question into 2 concise English search queries."""
     settings = get_settings()
@@ -176,6 +177,22 @@ async def build_search_queries(
     today_iso = datetime.now(IST).date().isoformat()
     needs_fresh = freshness in {"today", "this_week"} or topic in {"price", "alert", "scheme"}
 
+    history_block = ""
+    recent_turns = list(history or [])[-2:]
+    if recent_turns:
+        lines: list[str] = []
+        for turn in recent_turns:
+            h = str(turn.get("human") or "").strip()[:180]
+            a = str(turn.get("ai") or "").strip()[:200]
+            if h or a:
+                lines.append(f"Human: {h}\nAI: {a}")
+        if lines:
+            history_block = (
+                "Recent conversation (resolve references like 'this', 'that', 'దీనికి', 'ಇದಕ್ಕೆ' from here):\n"
+                + "\n---\n".join(lines)
+                + "\n"
+            )
+
     prompt = (
         "Rewrite this farmer question (which may be in Telugu, Kannada, or English) into "
         "exactly 2 concise English web-search queries.\n"
@@ -185,6 +202,7 @@ async def build_search_queries(
         f"District/Village from profile or query: {loc or 'not specified'}\n"
         f"State hint: {state or 'Karnataka (unless district clearly belongs to AP/Telangana/another state)'}\n"
         f"Freshness needed: {freshness or 'general'}\n"
+        f"{history_block}"
         "RULES:\n"
         "- Output clean English keywords only (no Telugu/Kannada script, no quotes).\n"
         "- Add the district/state when relevant.\n"
@@ -320,9 +338,11 @@ async def web_node(state: KisanState) -> dict[str, Any]:
                     limit=3,
                     min_similarity=_DOC_CACHE_MIN_SIMILARITY,
                     verified_only=True,
+                    query_text=transcript,
                 )
-                web_hits = [h for h in hits if str(h.get("source_url") or "").startswith("http")]
-                if web_hits:
+                # Accept both verified web URLs and local verified file:// advisory docs
+                doc_hits = [h for h in hits if str(h.get("source_url") or "").strip()]
+                if doc_hits:
                     kb_results = [
                         {
                             "title": h.get("title") or "Verified Advisory",
@@ -332,7 +352,7 @@ async def web_node(state: KisanState) -> dict[str, Any]:
                             "score": float(h.get("similarity") or 0.0),
                             "source_type": "doc_cache",
                         }
-                        for h in web_hits
+                        for h in doc_hits
                     ]
                     sources = _build_sources_list(kb_results)
                     model_used = "doc_cache"
@@ -382,6 +402,7 @@ async def web_node(state: KisanState) -> dict[str, Any]:
                 commodity=commodity,
                 location=location,
                 freshness=freshness,
+                history=state.get("history"),
             )
             ttl = (
                 int(getattr(settings, "WEB_CACHE_PRICE_TTL_SECONDS", 3600) or 3600)

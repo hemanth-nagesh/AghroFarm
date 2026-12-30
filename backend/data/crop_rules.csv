@@ -8,3 +8,65 @@ maize,Warangal,kharif,red,medium,Good option for well-drained red and chalka soi
 groundnut,Anantapur,kharif,red,low,Drought-tolerant choice for red sandy loam soils in low-rainfall zones.,https://angrau.ac.in/
 redgram,Anantapur,kharif,red,low,Intercrop or sole crop suitable for rainfed red soils.,https://angrau.ac.in/
 millets,Anantapur,kharif,red,low,Low water requirement crop resilient to dry spells.,https://angrau.ac.in/
+paddy,Raichur,kharif,black,high,Major Tungabhadra canal command crop; apply basal zinc sulphate to prevent Khaira.,https://uasraichur.edu.in/
+cotton,Raichur,kharif,black,medium,Well-suited to deep black soils under Tungabhadra or rainfed belts; monitor leaf reddening.,https://uasraichur.edu.in/
+redgram,Raichur,kharif,black,low,Strong pulse option on rainfed black soils; apply full basal dose with Rhizobium seed treatment.,https://uasraichur.edu.in/
+jowar,Raichur,rabi,black,low,Thrives on stored residual moisture in deep black soils of Zone 2.,https://uasraichur.edu.in/
+bengalgram,Raichur,rabi,black,low,Low-water rabi pulse well-suited to Zone 2 deep black soils.,https://uasraichur.edu.in/
+paddy,Raichur,summer,black,high,Recommended where canal or borewell irrigation is assured.,https://uasraichur.edu.in/
+paddy,Ballari,kharif,black,high,Key crop in Tungabhadra canal network; watch alkaline pockets for zinc deficiency.,https://uasraichur.edu.in/
+cotton,Ballari,kharif,black,medium,Major irrigated/rainfed black-soil fibre crop in Zone 3.,https://uasraichur.edu.in/
+maize,Ballari,kharif,red,medium,Suited to red loamy soils with assured rainfall or supplemental irrigation.,https://uasraichur.edu.in/
+groundnut,Ballari,kharif,red,low,Drought-resilient oilseed for red soils; apply gypsum at pegging stage.,https://uasraichur.edu.in/
+jowar,Ballari,rabi,black,low,Reliable residual-moisture cereal for Northern Dry Zone black soils.,https://uasraichur.edu.in/
+redgram,Kalaburagi,kharif,black,low,Flagship pulse crop of Kalaburagi deep black soils (Tur Bowl of Karnataka).,https://uasraichur.edu.in/
+bengalgram,Kalaburagi,rabi,black,low,Primary rabi pulse grown on residual moisture in deep black Vertisols.,https://uasraichur.edu.in/
+jowar,Kalaburagi,rabi,black,low,Ideal drought-tolerant rabi staple on deep black soils.,https://uasraichur.edu.in/
+sunflower,Kalaburagi,rabi,black,low,Good oilseed option for medium-to-deep black soils in Zone 2.,https://uasraichur.edu.in/
+redgram,Yadgir,kharif,black,low,Widely recommended rainfed pulse across Zone 2 black and mixed soils.,https://uasraichur.edu.in/
+cotton,Yadgir,kharif,black,medium,Performs well on Narayanpur/UKP command and deep black soils.,https://uasraichur.edu.in/
+paddy,Yadgir,kharif,black,high,Suited to Upper Krishna Project canal irrigated tracts.,https://uasraichur.edu.in/
+bengalgram,Yadgir,rabi,black,low,Low-input rabi pulse on stored black-soil moisture.,https://uasraichur.edu.in/
+paddy,Koppal,kharif,black,high,Major Tungabhadra Left Bank Canal command crop.,https://uasraichur.edu.in/
+maize,Koppal,kharif,red,medium,Good kharif cereal for mixed red and black soils.,https://uasraichur.edu.in/
+groundnut,Koppal,summer,red,medium,Summer oilseed option under borewell/canal irrigation; guard against iron chlorosis.,https://uasraichur.edu.in/
+bengalgram,Koppal,rabi,black,low,Well-suited rabi pulse on medium-to-deep black soils.,https://uasraichur.edu.in/
+redgram,Bidar,kharif,black,low,Core Zone 1 North Eastern Transition kharif pulse crop.,https://uasraichur.edu.in/
+sugarcane,Bidar,kharif,black,high,Major irrigated commercial crop in Bidar transition belt.,https://raitamitra.karnataka.gov.in/
+jowar,Bidar,rabi,black,low,Dependable rabi cereal on black and lateritic transition soils.,https://uasraichur.edu.in/
+cotton,Dharwad,kharif,black,medium,Classic Northern Transition Zone crop; add basal MgSO4 and ZnSO4.,https://uasd.edu/
+maize,Dharwad,kharif,black,medium,High-yield kharif option on medium black and red soils.,https://uasd.edu.in/
+bengalgram,Dharwad,rabi,black,low,Major rabi pulse on residual-moisture Vertisols.,https://uasd.edu/
+jowar,Dharwad,rabi,black,low,Well-suited rabi staple for Dharwad black soils.,https://uasd.edu/
+maize,Haveri,kharif,black,medium,Leading kharif cereal in Haveri; apply basal zinc sulphate against white bud.,https://uasd.edu/
+chilli,Haveri,kharif,black,medium,Famous Byadgi chilli belt suited to well-drained transition soils.,https://uasd.edu/
+cotton,Haveri,kharif,black,medium,Performs well on deep black transition soils with split N.,https://uasd.edu/
+sugarcane,Belagavi,kharif,black,high,Top sugarcane belt under Ghataprabha/Malaprabha/Krishna canals.,https://uasd.edu/
+maize,Belagavi,kharif,red,medium,Good kharif cereal across transition red and medium black soils.,https://uasd.edu/
+jowar,Belagavi,rabi,black,low,Strong rabi cereal for eastern plains deep black soils.,https://uasd.edu/
+jowar,Vijayapura,rabi,black,low,Dominant dryland rabi cereal in Zone 3 black soils.,https://uasd.edu/
+bengalgram,Vijayapura,rabi,black,low,Key rabi pulse with low water demand on deep black soils.,https://uasd.edu/
+onion,Vijayapura,rabi,black,medium,Good cash crop with sulphur nutrition via SSP.,https://iihr.res.in/
+cotton,Gadag,kharif,black,medium,Suited to Zone 3 medium-to-deep black soils.,https://uasd.edu/
+onion,Gadag,kharif,black,medium,Widely grown kharif/rabi vegetable crop on well-drained black soils.,https://iihr.res.in/
+bengalgram,Gadag,rabi,black,low,Primary rabi pulse on stored black-soil moisture.,https://uasd.edu/
+paddy,Mysuru,kharif,loam,high,Anchored by Cauvery/Kabini canal and tank irrigation.,https://uasbangalore.edu.in/
+millets,Mysuru,kharif,red,low,Ragi is a resilient Zone 6 staple on red sandy loams.,https://uasbangalore.edu.in/
+sugarcane,Mysuru,kharif,loam,high,Major Cauvery basin irrigated cash crop.,https://uasbangalore.edu.in/
+paddy,Mandya,kharif,loam,high,Prime KRS/Visvesvaraya canal crop; monitor alkaline pockets for zinc.,https://uasbangalore.edu.in/
+sugarcane,Mandya,kharif,loam,high,Flagship irrigated cash crop of Mandya district.,https://uasbangalore.edu.in/
+millets,Mandya,kharif,red,low,Ragi suits rainfed red sandy loams across Mandya.,https://uasbangalore.edu.in/
+millets,Bengaluru,kharif,red,low,Zone 5 Eastern Dry Zone benchmark rainfed crop (ragi).,https://uasbangalore.edu.in/
+tomato,Bengaluru,kharif,red,medium,Major horticultural crop on red sandy loams with drip fertigation.,https://iihr.res.in/
+tomato,Kolar,kharif,red,medium,Leading vegetable belt; manage calcium and boron for fruit quality.,https://iihr.res.in/
+groundnut,Kolar,kharif,red,low,Well-suited rainfed oilseed on red sandy loam soils.,https://uasbangalore.edu.in/
+paddy,Shivamogga,kharif,loam,high,Suited to Bhadra command and heavy-rain Malnad valleys.,https://raitamitra.karnataka.gov.in/
+maize,Shivamogga,kharif,red,medium,Strong kharif option in Southern Transition Zone.,https://raitamitra.karnataka.gov.in/
+groundnut,Chitradurga,kharif,red,low,Major Zone 4 Central Dry Zone rainfed oilseed crop.,https://uasbangalore.edu.in/
+millets,Chitradurga,kharif,red,low,Ragi thrives in low-rainfall red sandy loam belts.,https://uasbangalore.edu.in/
+maize,Davanagere,kharif,red,medium,Leading maize district; use basal ZnSO4 to prevent white bud.,https://uasbangalore.edu.in/
+paddy,Davanagere,kharif,loam,high,Important irrigated crop under Bhadra canal network.,https://uasbangalore.edu.in/
+millets,Tumakuru,kharif,red,low,Major ragi belt on Zone 4/5 red sandy loams.,https://uasbangalore.edu.in/
+groundnut,Tumakuru,kharif,red,low,Reliable rainfed oilseed on dryland red soils.,https://uasbangalore.edu.in/
+maize,Hassan,kharif,red,medium,Widely grown Southern Transition Zone cereal crop.,https://uasbangalore.edu.in/
+paddy,Hassan,kharif,loam,high,Suited to tank and canal irrigated valleys of Hassan.,https://uasbangalore.edu.in/

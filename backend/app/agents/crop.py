@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -16,6 +18,19 @@ from app.db.queries import find_crop_rules, search_doc_chunks
 from app.services.gemini import embed_text, llm
 from app.services.tavily import web_search
 from app.state import KisanState
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def infer_indian_season(now: Optional[datetime] = None) -> str:
+    """Infer the active Indian agricultural season from the IST calendar month."""
+    ref = now.astimezone(IST) if (now and now.tzinfo) else (now or datetime.now(IST))
+    month = ref.month
+    if 6 <= month <= 10:
+        return "kharif"
+    if month in (11, 12, 1, 2):
+        return "rabi"
+    return "summer"
 
 
 class CropChoice(BaseModel):
@@ -38,7 +53,7 @@ async def crop_node(state: KisanState) -> dict[str, Any]:
 
     profile = state.get("profile") or {}
     district = state.get("extracted_district") or profile.get("district")
-    season = state.get("extracted_season") or "kharif"
+    season = state.get("extracted_season") or infer_indian_season()
     soil = state.get("extracted_soil") or profile.get("soil")
     water = state.get("extracted_water") or profile.get("water")
     transcript = state.get("transcript") or ""
@@ -62,7 +77,7 @@ async def crop_node(state: KisanState) -> dict[str, Any]:
         if settings.GEMINI_API_KEY and settings.GEMINI_EMBED_MODEL:
             try:
                 q_vec = await embed_text(query_text)
-                docs = await search_doc_chunks(q_vec, limit=4, verified_only=True)
+                docs = await search_doc_chunks(q_vec, limit=4, verified_only=True, query_text=query_text)
             except Exception as emb_exc:
                 errors.append(f"crop_embed: {emb_exc}")
 

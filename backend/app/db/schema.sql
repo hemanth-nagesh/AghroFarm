@@ -52,6 +52,11 @@ create table if not exists doc_chunks (
   verified boolean default false
 );
 alter table doc_chunks add column if not exists verified boolean default false;
+alter table doc_chunks
+  add column if not exists content_tsv tsvector
+  generated always as (
+    to_tsvector('english', coalesce(title, '') || ' ' || coalesce(content, ''))
+  ) stored;
 
 create table if not exists api_cache (
   key text primary key,
@@ -77,6 +82,18 @@ create table if not exists trace_log (
   error text,
   created_at timestamptz default now()
 );
+
+-- Indexes (hot paths: conversation history, trace lookup, cache expiry, dose lookup, vector search)
+create index if not exists requests_session_created_idx on requests (session_id, created_at desc);
+create index if not exists requests_created_idx on requests (created_at);
+create index if not exists trace_log_request_idx on trace_log (request_id);
+create index if not exists api_cache_expires_idx on api_cache (expires_at);
+create index if not exists dose_table_lookup_idx on dose_table (lower(crop), lower(stage));
+create index if not exists crop_rules_lookup_idx on crop_rules (lower(district), lower(season));
+create index if not exists doc_chunks_source_idx on doc_chunks (source_url);
+create index if not exists doc_chunks_content_tsv_gin on doc_chunks using gin (content_tsv);
+-- Approximate nearest-neighbour index for cosine search (requires pgvector >= 0.5; Supabase supports it).
+create index if not exists doc_chunks_embedding_hnsw on doc_chunks using hnsw (embedding vector_cosine_ops);
 
 -- Enable RLS with no policies so only the backend (service role / direct DB user) can access tables.
 alter table farm_profile enable row level security;

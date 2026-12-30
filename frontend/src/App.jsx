@@ -1,14 +1,32 @@
 import React, { useEffect, useRef, useState } from "react";
+import { BrandLogoIcon, HeaderFarmScene } from "./components/AgriIcons.jsx";
 import Chat from "./components/Chat.jsx";
 import LocationPicker from "./components/LocationPicker.jsx";
 import PhotoInput from "./components/PhotoInput.jsx";
 import Recorder from "./components/Recorder.jsx";
+import { getTimeOfDay, t } from "./utils/i18n.js";
 import { StreamingMp3Player, consumeSseStream } from "./utils/streamingAudio.js";
 
-const STAGE_LABELS_TE = {
-  transcribing: "మాటలను రాస్తోంది...",
-  thinking: "సమాధానం సిద్ధం చేస్తోంది...",
-};
+const LANG_KEY = "kisan_voice_lang";
+const SPEECH_LANG = { te: "te-IN", kn: "kn-IN" };
+
+function getStoredLang() {
+  try {
+    return localStorage.getItem(LANG_KEY) === "kn" ? "kn" : "te";
+  } catch {
+    return "te";
+  }
+}
+
+function vibrate(pattern) {
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // ignore unsupported vibration API
+  }
+}
 
 function getOrCreateSessionId() {
   const key = "kisan_voice_session_id";
@@ -30,18 +48,38 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [recording, setRecording] = useState(false);
   const [recordError, setRecordError] = useState("");
+  const [lang, setLang] = useState(getStoredLang);
+  const [textMode, setTextMode] = useState(false);
+  const [draft, setDraft] = useState("");
   const [playingId, setPlayingId] = useState(null);
+
+  const langRef = useRef(lang);
   const mainRef = useRef(null);
+  const photoInputRef = useRef(null);
   const objectUrlsRef = useRef(new Set());
   const audioRef = useRef(null);
   const mp3PlayerRef = useRef(null);
   const streamAbortRef = useRef(null);
   const msgIdRef = useRef(0);
+  const timeOfDay = getTimeOfDay();
 
   const nextMsgId = () => {
     msgIdRef.current += 1;
     return `msg-${msgIdRef.current}`;
   };
+
+  useEffect(() => {
+    langRef.current = lang;
+    try {
+      localStorage.setItem(LANG_KEY, lang);
+    } catch {
+      // storage unavailable (private mode)
+    }
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+      document.title = t(lang, "page_title");
+    }
+  }, [lang]);
 
   const stopPlayback = () => {
     if (mp3PlayerRef.current) {
@@ -66,10 +104,12 @@ export default function App() {
       return;
     }
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = "te-IN";
+    const speechLang = SPEECH_LANG[langRef.current] || "te-IN";
+    utterance.lang = speechLang;
     const voices = window.speechSynthesis.getVoices?.() || [];
-    const teVoice = voices.find((v) => v.lang?.toLowerCase().startsWith("te"));
-    if (teVoice) utterance.voice = teVoice;
+    const prefix = speechLang.slice(0, 2);
+    const localVoice = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix));
+    if (localVoice) utterance.voice = localVoice;
     utterance.onend = () => setPlayingId((curr) => (curr === id ? null : curr));
     utterance.onerror = () => setPlayingId((curr) => (curr === id ? null : curr));
     setPlayingId(id);
@@ -152,6 +192,30 @@ export default function App() {
       .then((r) => (r.ok ? r.json() : {}))
       .then(setProfile)
       .catch(() => {});
+
+    // Restore recent turns so a page reload doesn't wipe the conversation.
+    fetch(`/api/history/${sessionId}?limit=20`)
+      .then((r) => (r.ok ? r.json() : { turns: [] }))
+      .then((data) => {
+        const turns = Array.isArray(data?.turns) ? data.turns : [];
+        if (turns.length === 0) return;
+        const restored = turns.flatMap((turn) => [
+          { id: nextMsgId(), role: "user", text: turn.transcript || "" },
+          {
+            id: nextMsgId(),
+            role: "assistant",
+            text: turn.answer || "",
+            streaming: false,
+            audioUrl: null,
+            sources: [],
+            agents: [],
+            cards: null,
+          },
+        ]);
+        setMessages((prev) => (prev.length > 0 ? prev : restored));
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   useEffect(() => {
@@ -190,6 +254,11 @@ export default function App() {
     setPhotoPreview("");
   };
 
+  const openCamera = () => {
+    if (loading || recording) return;
+    photoInputRef.current?.click();
+  };
+
   const saveProfile = async (update) => {
     try {
       const r = await fetch(`/api/profile/${sessionId}`, {
@@ -206,9 +275,13 @@ export default function App() {
     }
   };
 
-  const sendQuestion = async ({ audioBlob = null } = {}) => {
+  const sendQuestion = async ({ audioBlob = null, text = "" } = {}) => {
     if (loading) return;
-    if (!audioBlob && !photo) return;
+    const typed = (text || "").trim();
+    if (!audioBlob && !photo && !typed) return;
+
+    const activeLang = langRef.current;
+    const hasPhoto = Boolean(photo);
 
     setLoading(true);
     setRecordError("");
@@ -229,18 +302,25 @@ export default function App() {
     const userMsgId = nextMsgId();
     const assistantMsgId = nextMsgId();
 
-    // Unlock before reset() so unlock() never overwrites a MediaSource src URL
     mp3Player.unlock();
     mp3Player.reset({
       onPlayStart: () => setPlayingId(assistantMsgId),
       onComplete: () => setPlayingId((curr) => (curr === assistantMsgId ? null : curr)),
     });
 
-    const userLabel = audioBlob
-      ? photo
-        ? "వాయిస్ + పంట ఫోటో..."
-        : "వాయిస్ ప్రశ్న..."
-      : "పంట ఫోటో...";
+    const userLabel = typed
+      ? typed
+      : audioBlob
+        ? hasPhoto
+          ? t(activeLang, "label_voice_photo")
+          : t(activeLang, "label_voice")
+        : t(activeLang, "label_photo");
+
+    const initialStage = audioBlob
+      ? "transcribing"
+      : hasPhoto
+        ? "analyzing_photo"
+        : "thinking";
 
     setMessages((prev) => [
       ...prev,
@@ -250,14 +330,19 @@ export default function App() {
         role: "assistant",
         text: "",
         streaming: true,
-        statusText: audioBlob ? STAGE_LABELS_TE.transcribing : STAGE_LABELS_TE.thinking,
+        statusStage: initialStage,
+        statusText: t(activeLang, `stage_${initialStage}`),
         audioUrl: null,
         sources: [],
+        agents: [],
+        cards: null,
       },
     ]);
 
     const form = new FormData();
     form.append("session_id", sessionId);
+    form.append("lang", activeLang);
+    if (typed) form.append("text", typed);
     if (audioBlob) form.append("audio", audioBlob, "q.wav");
     if (photo) form.append("photo", photo, "crop.jpg");
     if (profile?.village) form.append("village", profile.village);
@@ -265,7 +350,6 @@ export default function App() {
     if (profile?.lat != null) form.append("lat", String(profile.lat));
     if (profile?.lon != null) form.append("lon", String(profile.lon));
 
-    // Detach photo without revoking immediately because the chat bubble displays it
     setPhoto(null);
     setPhotoPreview("");
 
@@ -282,7 +366,7 @@ export default function App() {
         signal: abortController.signal,
       });
       if (!r.ok || !r.body) {
-        let errDetail = "సర్వర్‌లో లోపం జరిగింది.";
+        let errDetail = t(activeLang, "server_error");
         try {
           const errJson = await r.json();
           if (errJson?.detail) errDetail = errJson.detail;
@@ -306,19 +390,31 @@ export default function App() {
             break;
           }
           case "status": {
-            const label = STAGE_LABELS_TE[event.stage] || "ఆలోచిస్తోంది...";
-            updateAssistant((m) => ({ ...m, statusText: label }));
+            const stage =
+              event.stage === "transcribing"
+                ? "transcribing"
+                : hasPhoto
+                  ? "analyzing_photo"
+                  : "thinking";
+            updateAssistant((m) => ({
+              ...m,
+              statusStage: stage,
+              statusText: t(activeLang, `stage_${stage}`),
+            }));
             break;
           }
           case "answer": {
-            // Show clean display_te immediately while MP3 SSE streams!
             finalAnswer = event.answer || "";
+            vibrate(15);
             updateAssistant((m) => ({
               ...m,
-              text: finalAnswer || "సమాధానం రాలేదు.",
+              text: finalAnswer || t(activeLang, "no_answer"),
               streaming: false,
+              statusStage: "",
               statusText: "",
               sources: Array.isArray(event.sources) ? event.sources : m.sources || [],
+              agents: Array.isArray(event.agents) ? event.agents : m.agents || [],
+              cards: event.cards && typeof event.cards === "object" ? event.cards : m.cards || null,
             }));
             break;
           }
@@ -341,14 +437,20 @@ export default function App() {
             const replayUrl = replayBlob ? createTrackedObjectUrl(replayBlob) : null;
             updateAssistant((m) => ({
               ...m,
-              text: finalAnswer || m.text || "సమాధానం రాలేదు.",
+              text: finalAnswer || m.text || t(activeLang, "no_answer"),
               streaming: false,
+              statusStage: "",
               statusText: "",
               audioUrl: replayUrl,
               sources:
                 Array.isArray(event.sources) && event.sources.length > 0
                   ? event.sources
                   : m.sources || [],
+              agents:
+                Array.isArray(event.agents) && event.agents.length > 0
+                  ? event.agents
+                  : m.agents || [],
+              cards: event.cards && typeof event.cards === "object" ? event.cards : m.cards || null,
             }));
             break;
           }
@@ -364,14 +466,15 @@ export default function App() {
       }
     } catch (err) {
       if (err?.name === "AbortError") {
-        updateAssistant((m) => ({ ...m, streaming: false, statusText: "" }));
+        updateAssistant((m) => ({ ...m, streaming: false, statusStage: "", statusText: "" }));
         return;
       }
-      const errText = err.message || "నెట్‌వర్క్ లోపం. దయచేసి మళ్లీ ప్రయత్నించండి.";
+      const errText = err.message || t(activeLang, "network_error");
       updateAssistant((m) => ({
         ...m,
         text: m.text || errText,
         streaming: false,
+        statusStage: "",
         statusText: "",
       }));
       speakWithSynthesis(assistantMsgId, errText);
@@ -383,22 +486,59 @@ export default function App() {
     }
   };
 
+  const submitDraft = (e) => {
+    e.preventDefault();
+    const q = draft.trim();
+    if (loading || (!q && !photo)) return;
+    setDraft("");
+    sendQuestion({ text: q });
+  };
+
+  const pickPrompt = (q) => {
+    if (loading) return;
+    sendQuestion({ text: q });
+  };
+
   return (
     <div className="app-shell">
       <div className="app-top">
-        <header className="app-header">
-          <div className="header-title">
-            <h1>కిసాన్ వాయిస్</h1>
-            <p className="subtitle">మీ తెలుగు వ్యవసాయ సహాయకుడు</p>
+        <header className={`app-header tod-${timeOfDay}`}>
+          <HeaderFarmScene />
+          <div className="header-brand">
+            <BrandLogoIcon size={36} />
+            <div className="header-title">
+              <h1>{t(lang, "app_title")}</h1>
+              <p className="subtitle">{t(lang, "app_subtitle")}</p>
+            </div>
           </div>
-          {health && (
-            <span className={`health-pill ${health.database_connected ? "ok" : "warn"}`}>
-              {health.database_connected ? "DB సిద్ధం" : "ఆఫ్‌లైన్"}
-            </span>
-          )}
+          <div className="header-actions">
+            <div className="lang-switch" role="group" aria-label="భాష / ಭಾಷೆ">
+              {[
+                ["te", "తెలుగు"],
+                ["kn", "ಕನ್ನಡ"],
+              ].map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
+                  className={`lang-btn ${lang === code ? "active" : ""}`}
+                  aria-pressed={lang === code}
+                  onClick={() => setLang(code)}
+                  disabled={loading || recording}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {health && (
+              <span className={`health-pill ${health.database_connected ? "ok" : "warn"}`}>
+                <span className="health-dot" aria-hidden="true" />
+                {health.database_connected ? t(lang, "db_ready") : t(lang, "db_offline")}
+              </span>
+            )}
+          </div>
         </header>
 
-        <LocationPicker profile={profile} onSave={saveProfile} />
+        <LocationPicker profile={profile} lang={lang} onSave={saveProfile} />
       </div>
 
       <main className="app-main" ref={mainRef}>
@@ -406,6 +546,9 @@ export default function App() {
           messages={messages}
           loading={loading}
           playingId={playingId}
+          lang={lang}
+          onPickPrompt={pickPrompt}
+          onOpenCamera={openCamera}
           onToggleSpeak={(msg) => playMessage(msg, { toggle: true })}
         />
       </main>
@@ -416,23 +559,48 @@ export default function App() {
         {photo && photoPreview && (
           <div className="dock-photo-strip">
             <div className="photo-preview">
-              <img src={photoPreview} alt="పంట ఫోటో" />
+              <img src={photoPreview} alt={t(lang, "photo_alt")} />
               <button
                 type="button"
                 className="btn-clear"
                 onClick={clearPhoto}
-                aria-label="ఫోటో తొలగించు"
+                aria-label={t(lang, "photo_remove")}
               >
                 ×
               </button>
             </div>
-            <span className="dock-photo-hint">మాట్లాడండి లేదా ఫోటోను పంపండి</span>
+            <span className="dock-photo-hint">{t(lang, "photo_hint")}</span>
           </div>
+        )}
+
+        {textMode && (
+          <form className="text-row" onSubmit={submitDraft}>
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder={t(lang, "text_placeholder")}
+              maxLength={1000}
+              enterKeyHint="send"
+              autoComplete="off"
+              aria-label={t(lang, "kbd_open")}
+              disabled={loading || recording}
+            />
+            <button
+              type="submit"
+              className="btn-primary btn-send-text"
+              disabled={loading || recording || (!draft.trim() && !photo)}
+            >
+              {t(lang, "send")}
+            </button>
+          </form>
         )}
 
         <div className="dock-controls">
           <div className="dock-side dock-left">
             <PhotoInput
+              inputRef={photoInputRef}
+              lang={lang}
               disabled={loading || recording}
               hasPhoto={Boolean(photo)}
               onSelect={handlePhotoSelect}
@@ -442,6 +610,7 @@ export default function App() {
 
           <div className="dock-center">
             <Recorder
+              lang={lang}
               disabled={loading}
               onRecordingChange={handleRecordingChange}
               onError={setRecordError}
@@ -450,14 +619,28 @@ export default function App() {
           </div>
 
           <div className="dock-side dock-right">
+            <button
+              type="button"
+              className={`btn-icon btn-kbd ${textMode ? "active" : ""}`}
+              onClick={() => setTextMode((v) => !v)}
+              disabled={recording}
+              aria-label={textMode ? t(lang, "kbd_close") : t(lang, "kbd_open")}
+              aria-pressed={textMode}
+              title={t(lang, "kbd_open")}
+            >
+              <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2" y="6" width="20" height="12" rx="2" />
+                <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+              </svg>
+            </button>
             {photo && !recording && (
               <button
                 type="button"
                 className="btn-icon btn-send-photo"
                 onClick={() => sendQuestion()}
                 disabled={loading}
-                aria-label="ఫోటో పంపండి"
-                title="ఫోటో పంపండి"
+                aria-label={t(lang, "photo_send")}
+                title={t(lang, "photo_send")}
               >
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M22 2L11 13" />

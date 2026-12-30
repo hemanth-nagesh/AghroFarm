@@ -12,6 +12,31 @@ from app.db.pool import get_pool
 
 logger = logging.getLogger(__name__)
 _doc_chunks_verified_cache: dict[int, bool] = {}
+_doc_chunks_tsv_cache: dict[int, bool] = {}
+
+
+async def _doc_chunks_has_tsv(conn: Any, pool: Any) -> bool:
+    """Check once per pool whether doc_chunks has the generated `content_tsv` column."""
+    pool_id = id(pool)
+    if pool_id in _doc_chunks_tsv_cache:
+        return _doc_chunks_tsv_cache[pool_id]
+    try:
+        exists = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'doc_chunks'
+                  AND column_name = 'content_tsv'
+            )
+            """
+        )
+        has_col = bool(exists)
+    except Exception:
+        has_col = False
+    _doc_chunks_tsv_cache[pool_id] = has_col
+    return has_col
 
 
 async def _doc_chunks_has_verified(conn: Any, pool: Any) -> bool:
@@ -180,40 +205,75 @@ async def search_doc_chunks(
     limit: int = 4,
     min_similarity: float = 0.35,
     verified_only: bool = False,
+    query_text: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     pool = get_pool()
     if pool is None or not embedding:
         return []
     vec_literal = "[" + ",".join(f"{x:.8f}" for x in embedding) + "]"
+    clean_query = (query_text or "").strip()
     async with pool.acquire() as conn:
         has_verified = await _doc_chunks_has_verified(conn, pool)
-        if has_verified:
-            where_verified = "AND verified = true" if verified_only else ""
+        has_tsv = bool(clean_query) and await _doc_chunks_has_tsv(conn, pool)
+        where_verified = "AND verified = true" if (has_verified and verified_only) else ""
+        verified_col = "verified," if has_verified else ""
+
+        if has_tsv:
             rows = await conn.fetch(
                 f"""
-                SELECT id, title, source_url, content, verified,
-                       1 - (embedding <=> $1::vector) AS similarity
-                FROM doc_chunks
-                WHERE embedding IS NOT NULL {where_verified}
-                ORDER BY embedding <=> $1::vector
+                WITH vec_candidates AS (
+                    SELECT id, title, source_url, content, {verified_col}
+                           1 - (embedding <=> $1::vector) AS similarity,
+                           COALESCE(ts_rank_cd(content_tsv, plainto_tsquery('english', $3)), 0.0) AS fts_rank
+                    FROM doc_chunks
+                    WHERE embedding IS NOT NULL {where_verified}
+                    ORDER BY embedding <=> $1::vector
+                    LIMIT $4
+                ),
+                fts_candidates AS (
+                    SELECT id, title, source_url, content, {verified_col}
+                           1 - (embedding <=> $1::vector) AS similarity,
+                           COALESCE(ts_rank_cd(content_tsv, plainto_tsquery('english', $3)), 0.0) AS fts_rank
+                    FROM doc_chunks
+                    WHERE embedding IS NOT NULL {where_verified}
+                      AND content_tsv @@ plainto_tsquery('english', $3)
+                    ORDER BY fts_rank DESC
+                    LIMIT $4
+                ),
+                combined AS (
+                    SELECT * FROM vec_candidates
+                    UNION
+                    SELECT * FROM fts_candidates
+                )
+                SELECT id, title, source_url, content, {verified_col}
+                       similarity,
+                       fts_rank,
+                       (0.75 * similarity + 0.25 * LEAST(1.0, fts_rank)) AS hybrid_score
+                FROM combined
+                WHERE similarity >= $5 OR fts_rank > 0.05
+                ORDER BY hybrid_score DESC
                 LIMIT $2
                 """,
                 vec_literal,
                 limit,
+                clean_query,
+                max(limit * 4, 16),
+                min_similarity,
             )
-        else:
-            rows = await conn.fetch(
-                """
-                SELECT id, title, source_url, content,
-                       1 - (embedding <=> $1::vector) AS similarity
-                FROM doc_chunks
-                WHERE embedding IS NOT NULL
-                ORDER BY embedding <=> $1::vector
-                LIMIT $2
-                """,
-                vec_literal,
-                limit,
-            )
+            return [_row_to_dict(r) for r in rows]
+
+        rows = await conn.fetch(
+            f"""
+            SELECT id, title, source_url, content, {verified_col}
+                   1 - (embedding <=> $1::vector) AS similarity
+            FROM doc_chunks
+            WHERE embedding IS NOT NULL {where_verified}
+            ORDER BY embedding <=> $1::vector
+            LIMIT $2
+            """,
+            vec_literal,
+            limit,
+        )
         results = [_row_to_dict(r) for r in rows]
         return [r for r in results if float(r.get("similarity", 0)) >= min_similarity]
 
@@ -355,17 +415,17 @@ async def create_request(
     return str(rid)
 
 
-async def get_recent_conversation(session_id: str, *, limit: int = 3) -> list[dict[str, str]]:
-    """Return up to `limit` (max 3) recent (human, ai) message pairs in chronological order."""
+async def get_recent_conversation(session_id: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    """Return up to `limit` (max 5) recent conversation turns in chronological order."""
     pool = get_pool()
-    capped = max(0, min(int(limit), 3))
+    capped = max(0, min(int(limit), 5))
     if pool is None or capped == 0:
         return []
     sid = uuid.UUID(session_id)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT transcript, answer
+            SELECT transcript, answer, agents, created_at
             FROM requests
             WHERE session_id = $1
               AND COALESCE(BTRIM(transcript), '') <> ''
@@ -376,10 +436,18 @@ async def get_recent_conversation(session_id: str, *, limit: int = 3) -> list[di
             sid,
             capped,
         )
-    pairs = [
-        {"human": str(r["transcript"]).strip(), "ai": str(r["answer"]).strip()}
-        for r in reversed(rows)
-    ]
+    pairs: list[dict[str, Any]] = []
+    for r in reversed(rows):
+        created = r["created_at"]
+        created_iso = created.isoformat() if isinstance(created, (date, datetime)) else (str(created) if created else None)
+        pairs.append(
+            {
+                "human": str(r["transcript"]).strip(),
+                "ai": str(r["answer"]).strip(),
+                "agents": list(r["agents"] or []),
+                "created_at": created_iso,
+            }
+        )
     return pairs[-capped:]
 
 
@@ -466,3 +534,37 @@ async def prune_old_traces(days: int = 30) -> int:
             days,
         )
         return int(res.split()[-1])
+
+
+async def prune_expired_cache() -> int:
+    """Delete expired api_cache rows (free-tier housekeeping)."""
+    pool = get_pool()
+    if pool is None:
+        return 0
+    async with pool.acquire() as conn:
+        res = await conn.execute("DELETE FROM api_cache WHERE expires_at < now()")
+        return int(res.split()[-1])
+
+
+async def get_conversation_history(session_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Return up to `limit` most recent answered turns for a session in chronological order."""
+    pool = get_pool()
+    capped = max(0, min(int(limit), 50))
+    if pool is None or capped == 0:
+        return []
+    sid = uuid.UUID(session_id)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, transcript, answer, agents, created_at
+            FROM requests
+            WHERE session_id = $1
+              AND COALESCE(BTRIM(transcript), '') <> ''
+              AND COALESCE(BTRIM(answer), '') <> ''
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            sid,
+            capped,
+        )
+    return [_row_to_dict(r) for r in reversed(rows)]

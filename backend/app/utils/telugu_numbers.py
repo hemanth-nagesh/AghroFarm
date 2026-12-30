@@ -525,3 +525,131 @@ def format_weather_te(weather: dict[str, Any]) -> tuple[str, str]:
 
     msg = "వాతావరణ వివరాలు లభించలేదు."
     return msg, msg
+
+
+# ---------------------------------------------------------------------------
+# Spoken Telugu number words -> digits (inverse of num_to_telugu_words) so the
+# safety layer can validate numbers in speech_te / display text written as words.
+# ---------------------------------------------------------------------------
+
+_NUM_WORD_TO_INT: dict[str, int] = {w: v for v, w in _ONES.items()}
+_TENS_WORD_TO_INT: dict[str, int] = {w: v for v, w in _TENS.items()}
+_PUNCT_SPLIT_RE = re.compile(r"^([^\w\u0C00-\u0C7F]*)(.*?)([^\w\u0C00-\u0C7F]*)$", re.DOTALL)
+
+
+def _classify_num_word(core: str) -> Optional[tuple[str, int]]:
+    if core in _TENS_WORD_TO_INT:
+        return "tens", _TENS_WORD_TO_INT[core]
+    if core in _NUM_WORD_TO_INT:
+        val = _NUM_WORD_TO_INT[core]
+        return ("digit" if val < 10 else "teen"), val
+    if core == "వందల":
+        return "hmul", 100
+    if core in ("వంద", "నూట"):
+        return "hundred", 100
+    if core == "పాయింట్":
+        return "point", 0
+    return None
+
+
+def _parse_number_run(toks: list[tuple[str, int]]) -> list[str]:
+    out: list[str] = []
+    i, n = 0, len(toks)
+    while i < n:
+        kind, val = toks[i]
+        if kind in ("hmul", "point"):
+            i += 1
+            continue
+        text: Optional[str] = None
+        num = 0
+        has_hundred = False
+        if kind == "digit" and i + 1 < n and toks[i + 1][0] == "hmul":
+            num, has_hundred, i = val * 100, True, i + 2
+        elif kind == "hundred":
+            num, has_hundred, i = 100, True, i + 1
+
+        if has_hundred or kind in ("tens", "teen"):
+            if not has_hundred:
+                num, i = val, i + 1
+            # After a hundred: optional tens | teen. After a bare tens: nothing but a ones digit.
+            if has_hundred and i < n and toks[i][0] == "tens":
+                num, i = num + toks[i][1], i + 1
+                has_tens = True
+            elif has_hundred and i < n and toks[i][0] == "teen":
+                num, i = num + toks[i][1], i + 1
+                has_tens = False
+            else:
+                has_tens = kind == "tens"
+            if (
+                (has_hundred or has_tens)
+                and i < n
+                and toks[i][0] == "digit"
+                and toks[i][1] > 0
+                and not (i + 1 < n and toks[i + 1][0] == "hmul")
+            ):
+                num, i = num + toks[i][1], i + 1
+        else:  # bare digit word(s)
+            j = i
+            while j < n and toks[j][0] == "digit":
+                j += 1
+            if j - i >= 4:  # digit-by-digit reading of 4+ digit numbers
+                text = "".join(str(t[1]) for t in toks[i:j])
+                i = j
+            else:
+                num, i = val, i + 1
+        s = text if text is not None else str(num)
+        if i + 1 < n and toks[i][0] == "point" and toks[i + 1][0] == "digit":
+            s = f"{s}.{toks[i + 1][1]}"
+            i += 2
+        out.append(s)
+    return out
+
+
+def words_to_digits_te(text: str) -> str:
+    """Replace runs of Telugu number words (e.g. 'ముప్పై రెండు పాయింట్ ఐదు') with digits ('32.5')."""
+    if not text:
+        return ""
+    matches = list(re.finditer(r"\S+", text))
+    pieces: list[str] = []
+    last = 0
+    i = 0
+    while i < len(matches):
+        lead, core, trail = _PUNCT_SPLIT_RE.match(matches[i].group(0)).groups()  # type: ignore[union-attr]
+        cls = _classify_num_word(core)
+        if cls is None:
+            i += 1
+            continue
+        toks = [cls]
+        first_lead = lead
+        run_trail = trail
+        j = i
+        while not run_trail and j + 1 < len(matches):
+            nl, nc, nt = _PUNCT_SPLIT_RE.match(matches[j + 1].group(0)).groups()  # type: ignore[union-attr]
+            ncls = _classify_num_word(nc) if not nl else None
+            if ncls is None:
+                break
+            toks.append(ncls)
+            run_trail = nt
+            j += 1
+        nums = _parse_number_run(toks)
+        pieces.append(text[last : matches[i].start()])
+        pieces.append(first_lead + " ".join(nums) + run_trail)
+        last = matches[j].end()
+        i = j + 1
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+_TAG_SPLIT_RE = re.compile(r"(<[^<>]{1,40}>)")
+
+
+def normalize_speech_preserving_tags(text: str) -> str:
+    """Run normalize_for_speech_te on each text segment while keeping inline <Audio> tags intact."""
+    if not text:
+        return ""
+    out: list[str] = []
+    for part in _TAG_SPLIT_RE.split(text):
+        if not part:
+            continue
+        out.append(part if _TAG_SPLIT_RE.fullmatch(part) else normalize_for_speech_te(part))
+    return re.sub(r"\s+", " ", " ".join(out)).strip()

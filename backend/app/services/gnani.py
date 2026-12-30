@@ -20,6 +20,14 @@ logger = logging.getLogger(__name__)
 BASE = "https://api.vachana.ai"
 DEFAULT_STREAM_SAMPLE_RATE = 24000
 _cache_bucket_missing = False
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro) -> None:
+    """Fire-and-forget while keeping a strong reference so the task can't be garbage-collected mid-upload."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 def _headers() -> dict[str, str]:
@@ -339,7 +347,7 @@ async def tts_stream_pcm(
                     del all_pcm[-1]
                 if not _cache_bucket_missing:
                     wav_full = wrap_pcm_as_wav(bytes(all_pcm), sample_rate=eff_sr, channels=eff_ch)
-                    asyncio.create_task(put_cached_audio_bytes(cache_key, wav_full))
+                    _spawn_bg(put_cached_audio_bytes(cache_key, wav_full))
             return
         except Exception as exc:
             if emitted_any:
@@ -364,7 +372,7 @@ async def tts_stream_pcm(
         pcm = pcm[:-1]
     if pcm:
         if not _cache_bucket_missing:
-            asyncio.create_task(put_cached_audio_bytes(cache_key, wrap_pcm_as_wav(pcm, sample_rate=sr, channels=ch)))
+            _spawn_bg(put_cached_audio_bytes(cache_key, wrap_pcm_as_wav(pcm, sample_rate=sr, channels=ch)))
         yield pcm, sr, ch
 
 
@@ -378,6 +386,7 @@ async def tts_stream_mp3(
     first_chunk_bytes: int = 1200,
     min_chunk_bytes: int = 3200,
     max_429_retries: int = 3,
+    use_cache: bool = True,
 ) -> AsyncIterator[bytes]:
     """Stream raw MP3 chunks from Gnani /api/v1/tts/sse (~780ms TTFC, ~1.8s total).
 
@@ -394,7 +403,9 @@ async def tts_stream_mp3(
     cache_key = hashlib.sha256(
         f"mp3:{eff_model}:{eff_voice}:{speed}:{text}".encode("utf-8")
     ).hexdigest() + ".mp3"
-    cached = await get_cached_audio_bytes(cache_key)
+    # Dynamic LLM replies almost never repeat, so callers disable the cache for them to skip the
+    # ~150-400ms Supabase round-trip (and avoid filling free-tier storage with one-off audio).
+    cached = await get_cached_audio_bytes(cache_key) if use_cache else None
     if cached:
         yield cached
         return
@@ -463,10 +474,8 @@ async def tts_stream_mp3(
                 emitted_any = True
                 yield bytes(pending)
 
-            if all_mp3 and not _cache_bucket_missing:
-                asyncio.create_task(
-                    put_cached_audio_bytes(cache_key, bytes(all_mp3), content_type="audio/mpeg")
-                )
+            if all_mp3 and use_cache and not _cache_bucket_missing:
+                _spawn_bg(put_cached_audio_bytes(cache_key, bytes(all_mp3), content_type="audio/mpeg"))
             return
         except Exception as exc:
             if emitted_any:
@@ -486,8 +495,8 @@ async def tts_stream_mp3(
                 continue
             raise
     if mp3_bytes:
-        if not _cache_bucket_missing:
-            asyncio.create_task(put_cached_audio_bytes(cache_key, mp3_bytes, content_type="audio/mpeg"))
+        if use_cache and not _cache_bucket_missing:
+            _spawn_bg(put_cached_audio_bytes(cache_key, mp3_bytes, content_type="audio/mpeg"))
         yield mp3_bytes
 
 
@@ -499,5 +508,5 @@ async def tts_with_cache(text: str, *, language: str = "te-IN") -> tuple[bytes, 
         return cached, tts_content_type(), True
     audio = await tts(text, language=language)
     if not _cache_bucket_missing:
-        asyncio.create_task(put_cached_audio_bytes(filename, audio))
+        _spawn_bg(put_cached_audio_bytes(filename, audio))
     return audio, tts_content_type(), False

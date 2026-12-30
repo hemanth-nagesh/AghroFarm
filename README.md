@@ -80,13 +80,14 @@ Base path `/api`.
 | GET/HEAD | `/health` | Health: DB status + missing env keys |
 | GET | `/profile/{session_id}` | Read farm profile |
 | PUT | `/profile/{session_id}` | Upsert farm profile |
+| GET | `/history/{session_id}?limit=20` | Recent answered turns (restores chat after reload) |
 | GET | `/trace/{request_id}` | Request + trace log steps |
 | GET | `/reverse-geocode?lat=&lon=` | Reverse geocode GPS → village/district/state |
 | POST | `/ask` | Synchronous full response (JSON) |
 | POST | `/ask/stream` | SSE streaming (STT inside SSE) |
 | POST | `/ask/fast` | Progressive SSE (transcript → answer → MP3 chunks → done) |
 
-`/ask*` accepts multipart form: `session_id`, `text`, `village`, `district`, `lat`, `lon`, `audio` (WAV), `photo` (image).
+`/ask*` accepts multipart form: `session_id`, `text`, `village`, `district`, `lat`, `lon`, `lang` (`te` default | `kn`; drives STT/TTS language and reply language), `audio` (WAV), `photo` (image).
 
 Response fields: `request_id`, `session_id`, `transcript`, `answer` (display_te), `speech_te`, `audio_base64`/`audio_content_type` (or SSE audio chunks), `agents`, `safety_passed`, `traces`, `followup`.
 
@@ -115,7 +116,7 @@ OPENWEATHERMAP_API_KEY, TAVILY_API_KEY,
 DATABASE_URL, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 ```
 
-Optional overrides: `GEMINI_ROUTER_MODEL`, `GEMINI_WRITER_MODEL`, `GEMINI_VISION_MODEL`, `GNANI_TTS_CONTAINER` (mp3), `GNANI_TTS_SAMPLE_RATE` (24000), `WEATHER_PROVIDER` (openmeteo_primary), `WEATHER_CACHE_TTL_SECONDS` (1800), `STRICT_CONFIG`, plus runtime limits (`MAX_AUDIO_BYTES`, `MAX_PHOTO_BYTES`, `MAX_TEXT_CHARS`, `RATE_LIMIT_*`, `LLM_TIMEOUT_SECONDS`, `HTTP_TIMEOUT_SECONDS`, `TTS_CACHE_BUCKET`).
+Optional overrides: `GEMINI_ROUTER_MODEL`, `GEMINI_WRITER_MODEL`, `GEMINI_VISION_MODEL`, `GNANI_TTS_CONTAINER` (mp3), `GNANI_TTS_SAMPLE_RATE` (24000), `WEATHER_PROVIDER` (openmeteo_primary), `WEATHER_CACHE_TTL_SECONDS` (1800), `STRICT_CONFIG`, plus runtime limits (`MAX_AUDIO_BYTES`, `MAX_PHOTO_BYTES`, `MAX_TEXT_CHARS`, `RATE_LIMIT_*`, `LLM_TIMEOUT_SECONDS`, `HTTP_TIMEOUT_SECONDS`, `TTS_CACHE_BUCKET`), `TRUSTED_PROXY_HOPS` (default 1; reverse-proxy hops used to read the client IP from `X-Forwarded-For` for rate limiting, 0 = ignore header), `TTS_CACHE_MAX_CHARS` (160; only short/reusable utterances are cached), `TRACE_RETENTION_DAYS` (30; old requests/traces and expired `api_cache` rows are pruned every 6h).
 
 ## Setup (Local)
 
@@ -136,7 +137,7 @@ npm install
 npm run dev   # Vite dev server; proxy /api to backend if configured
 ```
 
-Apply DB schema: run `backend/app/db/schema.sql` in the Supabase SQL editor.
+Apply DB schema: run `backend/app/db/schema.sql` in the Supabase SQL editor (re-run it after upgrades: it is idempotent and adds the performance indexes, including the HNSW vector index).
 
 Smoke test services:
 ```bash

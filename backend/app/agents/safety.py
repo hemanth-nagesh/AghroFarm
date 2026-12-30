@@ -6,18 +6,20 @@ import re
 import time
 from typing import Any
 
+from typing import Optional
+
 from app.state import KisanState
-from app.utils.telugu_numbers import format_weather_te
+from app.utils.telugu_numbers import format_weather_te, strip_audio_tags, words_to_digits_te
 
 # Matches numbers associated with weight/volume dose units in English, Telugu, or Kannada
 DOSE_NUMBER_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(?:కి\.?గ్రా\.?|కిలోలు|కిలో|గ్రాములు|గ్రా\.?|మి\.?లీ\.?|లీటర్|లీటర్లు|లీటరు|ಮಿ\.?ಲೀ\.?|ಲೀಟರ್‌ಗೆ|ಲೀಟರ್|ಕಿಲೋ|ಕೆ\.?ಜಿ\.?|ಗ್ರಾಂ|(?:kg|kgs|grams?|g|ml|l|litres?|liters?)(?![a-z]))",
+    r"(\d+(?:\.\d+)?)\s*(?:కి\.?గ్రా\.?|కిలోలు|కిలో(?!మీటర్)|గ్రాములు|గ్రా\.?|మి\.?లీ\.?|మిల్లీలీటర్|లీటర్|లీటర్లు|లీటరు|ಮಿ\.?ಲೀ\.?|ಲೀಟರ್‌ಗೆ|ಲೀಟರ್|ಕಿಲೋ|ಕೆ\.?ಜಿ\.?|ಗ್ರಾಂ|(?:kg|kgs|grams?|g|ml|l|litres?|liters?)(?![a-z]))",
     flags=re.IGNORECASE,
 )
 
 # Matches numbers associated with weather units in English or Telugu
 WEATHER_NUMBER_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(?:°\s*c|డిగ్రీ|డిగ్రీల|మి\.?మీ\.?|మిల్లీమీటర్|mm|%|శాతం|కి\.?మీ\.?|km/?h|kmph)",
+    r"(\d+(?:\.\d+)?)\s*(?:°\s*c|డిగ్రీ|డిగ్రీల|మి\.?మీ\.?|మిల్లీమీటర్|mm|%|శాతం|కి\.?మీ\.?|కిలోమీటర్|km/?h|kmph)",
     flags=re.IGNORECASE,
 )
 
@@ -111,11 +113,21 @@ def _allowed_fertilizer_numbers(fert: dict[str, Any] | None) -> set[float]:
         return allowed
     if fert.get("acres") is not None:
         allowed.add(round(float(fert["acres"]), 2))
+    if fert.get("inferred_das") is not None:
+        allowed.add(round(float(fert["inferred_das"]), 2))
     for bucket in ("per_acre", "total"):
         vals = fert.get(bucket) or {}
         for v in vals.values():
             if v is not None:
                 allowed.add(round(float(v), 2))
+    bags = fert.get("bags") or {}
+    if isinstance(bags, dict):
+        for bucket in ("per_acre", "total"):
+            bvals = bags.get(bucket) or {}
+            if isinstance(bvals, dict):
+                for v in bvals.values():
+                    if v is not None:
+                        allowed.add(round(float(v), 2))
     return allowed
 
 
@@ -178,6 +190,33 @@ def validate_weather_numbers(display_te: str, weather_result: dict[str, Any] | N
     return violations
 
 
+def _text_variants(text: str, *, strip_tags: bool = False) -> list[str]:
+    """Return the text plus a digits-form (Telugu number words converted) so word-form numbers are checked too."""
+    base = strip_audio_tags(text) if strip_tags else (text or "")
+    variants = [base]
+    as_digits = words_to_digits_te(base)
+    if as_digits != base:
+        variants.append(as_digits)
+    return variants
+
+
+def validate_weather_numbers_all(
+    display_te: str,
+    weather_result: dict[str, Any] | None,
+    speech_te: Optional[str] = None,
+) -> list[str]:
+    """Check weather numbers in display_te AND speech_te, including numbers spelled as Telugu words."""
+    violations: list[str] = []
+    texts = _text_variants(display_te)
+    if speech_te:
+        texts += _text_variants(speech_te, strip_tags=True)
+    for t in texts:
+        for v in validate_weather_numbers(t, weather_result):
+            if v not in violations:
+                violations.append(v)
+    return violations
+
+
 def _has_near_keyword(text_l: str, start: int, end: int, keywords: tuple[str, ...], window: int = 80) -> bool:
     lo = max(0, start - window)
     hi = min(len(text_l), end + window)
@@ -217,8 +256,31 @@ def validate_answer_safety(
     doctor_result: dict[str, Any] | None,
     intents: list[str] | None = None,
     web_result: dict[str, Any] | None = None,
+    speech_te: Optional[str] = None,
 ) -> tuple[bool, list[str]]:
-    """Return (passed, violations). Rejects ungrounded doses, doctor/web pesticide quantities, and tank-mix ratios."""
+    """Return (passed, violations). Rejects ungrounded doses, doctor/web pesticide quantities, and tank-mix ratios.
+
+    Checks display_te and (when given) speech_te, both as written and with Telugu number words
+    converted to digits, so a hallucinated dose cannot hide in spoken-word form.
+    """
+    texts = _text_variants(display_te)
+    if speech_te:
+        texts += _text_variants(speech_te, strip_tags=True)
+    violations: list[str] = []
+    for t in dict.fromkeys(texts):  # de-dupe, keep order
+        for v in _validate_single_text(t, fertilizer_result, doctor_result, intents, web_result):
+            if v not in violations:
+                violations.append(v)
+    return len(violations) == 0, violations
+
+
+def _validate_single_text(
+    display_te: str,
+    fertilizer_result: dict[str, Any] | None,
+    doctor_result: dict[str, Any] | None,
+    intents: list[str] | None,
+    web_result: dict[str, Any] | None,
+) -> list[str]:
     violations: list[str] = []
     text = display_te or ""
     text_l = text.lower()
@@ -260,7 +322,7 @@ def validate_answer_safety(
     if web_result:
         violations.extend(validate_web_dosage_safety(text, web_result))
 
-    return len(violations) == 0, violations
+    return violations
 
 
 async def safety_node(state: KisanState) -> dict[str, Any]:
@@ -277,8 +339,10 @@ async def safety_node(state: KisanState) -> dict[str, Any]:
     web = state.get("web_result")
     intents = state.get("intents") or []
 
-    passed, violations = validate_answer_safety(display_te, fert, doc, intents, web_result=web)
-    weather_violations = validate_weather_numbers(display_te, weather)
+    passed, violations = validate_answer_safety(
+        display_te, fert, doc, intents, web_result=web, speech_te=speech_te
+    )
+    weather_violations = validate_weather_numbers_all(display_te, weather, speech_te)
 
     if not passed:
         # Replace unsafe output with a deterministic Telugu/Kannada refusal
@@ -287,13 +351,18 @@ async def safety_node(state: KisanState) -> dict[str, Any]:
         speech_te = safe_msg
     elif weather_violations:
         violations.extend(weather_violations)
-        # Replace mismatched weather reply with exact deterministic Telugu output
-        if weather and weather.get("ok") and not fert and not doc and not web and not state.get("crop_result"):
+        weather_only = bool(
+            weather and weather.get("ok") and not fert and not doc and not web and not state.get("crop_result")
+        )
+        if weather_only:
+            # Replace mismatched weather reply with exact deterministic Telugu output
             display_te, speech_te = format_weather_te(weather)
         else:
-            _, safe_sp = format_weather_te(weather) if weather else ("", "")
-            if safe_sp:
-                speech_te = safe_sp
+            # Mixed-intent reply: rebuild BOTH display and speech from grounded agent results
+            # (never keep the ungrounded number in either channel).
+            from app.agents.writer import deterministic_fallback_te
+
+            display_te, speech_te = deterministic_fallback_te(state)
 
     latency = int((time.perf_counter() - t0) * 1000)
     traces.append(

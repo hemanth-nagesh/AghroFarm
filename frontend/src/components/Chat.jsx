@@ -1,4 +1,12 @@
 import React from "react";
+import { getTimeOfDay, t } from "../utils/i18n.js";
+import {
+  BrandLogoIcon,
+  DomainIcon,
+  SoundwaveBars,
+  SproutThinkingIcon,
+} from "./AgriIcons.jsx";
+import { AnswerCards, FollowupChips, TopicBadges } from "./AnswerCards.jsx";
 
 function safeHttpUrl(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -22,45 +30,103 @@ function sourceChipLabel(src, href) {
   }
 }
 
-function uniqueValidSources(rawSources) {
+function localGuideLabel(rawUrl, fallbackTitle, lang) {
+  const cleaned = String(rawUrl || "")
+    .replace(/^file:\/\//i, "")
+    .replace(/\.(md|pdf|txt)$/i, "")
+    .trim();
+  return cleaned || fallbackTitle || t(lang, "local_guide_badge");
+}
+
+function uniqueValidSources(rawSources, lang = "te") {
   if (!Array.isArray(rawSources) || rawSources.length === 0) return [];
   const seen = new Set();
   const out = [];
   for (const s of rawSources) {
-    const href = safeHttpUrl(s?.url);
-    if (!href || seen.has(href)) continue;
+    const rawUrl = String(s?.url || "").trim();
+    if (!rawUrl || seen.has(rawUrl)) continue;
+    if (/^file:\/\//i.test(rawUrl)) {
+      seen.add(rawUrl);
+      out.push({
+        key: rawUrl,
+        href: null,
+        label: localGuideLabel(rawUrl, s?.title, lang),
+        title: s?.title || rawUrl,
+        trusted: true,
+        local: true,
+      });
+      continue;
+    }
+    const href = safeHttpUrl(rawUrl);
+    if (!href) continue;
     seen.add(href);
     out.push({
+      key: href,
       href,
       label: sourceChipLabel(s, href),
       title: s?.title || href,
       trusted: Boolean(s?.trusted),
+      local: false,
     });
   }
   return out;
 }
 
-export default function Chat({ messages, loading, playingId, activeSentence, onToggleSpeak }) {
+export default function Chat({
+  messages,
+  loading,
+  playingId,
+  lang = "te",
+  onToggleSpeak,
+  onPickPrompt,
+  onOpenCamera,
+}) {
   const hasStreamingBubble = messages.some((m) => m.role === "assistant" && m.streaming);
 
   if (messages.length === 0 && !loading) {
+    const tod = getTimeOfDay();
+    const greetingKey = `greeting_${tod}`;
+    const tiles = t(lang, "tiles") || [];
+
     return (
-      <div className="chat-empty">
-        <div className="empty-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="9" y="2" width="6" height="12" rx="3" />
-            <path d="M5 10a7 7 0 0 0 14 0" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-            <line x1="8" y1="21" x2="16" y2="21" />
-          </svg>
+      <div className="welcome-hub">
+        <div className="welcome-banner">
+          <div className="welcome-logo">
+            <BrandLogoIcon size={38} />
+          </div>
+          <div className="welcome-text">
+            <p className="welcome-greeting">{t(lang, greetingKey)}</p>
+            <p className="welcome-sub">{t(lang, "hub_hint")}</p>
+          </div>
         </div>
-        <p className="empty-title">నమస్కారం! కింద మైక్ బటన్ నొక్కి తెలుగులో అడగండి:</p>
-        <ul>
-          <li>“రేపు వర్షం పడుతుందా?”</li>
-          <li>“రెండు ఎకరాల వరి పిలక దశకు ఎంత ఎరువు వేయాలి?”</li>
-          <li>“మా ప్రాంతంలో ఏ పంట వేయడం మంచిది?”</li>
-          <li>దెబ్బతిన్న ఆకు ఫోటో తీసి పంపండి</li>
-        </ul>
+
+        <div className="hub-grid">
+          {tiles.map((tile) => (
+            <button
+              key={tile.id}
+              type="button"
+              className={`hub-tile hub-tile-${tile.id}`}
+              onClick={() => onPickPrompt?.(tile.prompt)}
+            >
+              <span className="hub-tile-icon">
+                <DomainIcon kind={tile.icon} size={24} />
+              </span>
+              <span className="hub-tile-title">{tile.title}</span>
+              <span className="hub-tile-sub">{tile.subtitle}</span>
+            </button>
+          ))}
+        </div>
+
+        <button type="button" className="scan-cta-card" onClick={() => onOpenCamera?.()}>
+          <span className="scan-cta-icon">
+            <DomainIcon kind="camera" size={26} />
+          </span>
+          <span className="scan-cta-copy">
+            <strong>{t(lang, "scan_cta_title")}</strong>
+            <span>{t(lang, "scan_cta_sub")}</span>
+          </span>
+          <span className="scan-cta-arrow" aria-hidden="true">›</span>
+        </button>
       </div>
     );
   }
@@ -69,121 +135,138 @@ export default function Chat({ messages, loading, playingId, activeSentence, onT
     <div className="chat-list">
       {messages.map((m, idx) => {
         const isPlaying = m.id != null && playingId === m.id;
-        const activeSeq =
-          isPlaying && activeSentence && activeSentence.msgId === m.id
-            ? activeSentence.seq
-            : null;
-        const showSyncedSentences =
-          isPlaying && activeSeq != null && Array.isArray(m.sentences) && m.sentences.length > 0;
         const waitingForFirstToken = m.role === "assistant" && m.streaming && !m.text;
         const validSources =
-          m.role === "assistant" && !m.streaming ? uniqueValidSources(m.sources) : [];
+          m.role === "assistant" && !m.streaming ? uniqueValidSources(m.sources, lang) : [];
+        const isLatestMessage = idx === messages.length - 1;
+        const nextMsg = messages[idx + 1];
+        const isScanningPhoto =
+          m.role === "user" &&
+          Boolean(m.photoUrl) &&
+          loading &&
+          nextMsg?.role === "assistant" &&
+          nextMsg?.streaming;
 
         return (
           <div key={m.id || idx} className={`msg ${m.role}`}>
             <div className={`msg-bubble${waitingForFirstToken ? " loading" : ""}`}>
               {m.photoUrl && (
-                <img src={m.photoUrl} alt="పంట ఫోటో" className="msg-photo" />
+                <div className={`msg-photo-wrap${isScanningPhoto ? " scanning" : ""}`}>
+                  <img src={m.photoUrl} alt={t(lang, "photo_alt")} className="msg-photo" />
+                  {isScanningPhoto && (
+                    <>
+                      <span className="scan-line" aria-hidden="true" />
+                      <span className="scan-badge">{t(lang, "scanning_badge")}</span>
+                    </>
+                  )}
+                </div>
               )}
+
               {m.role === "assistant" ? (
                 waitingForFirstToken ? (
-                  <>
-                    <span className="typing-dots" aria-hidden="true">
-                      <span />
-                      <span />
-                      <span />
+                  <div className="thinking-row">
+                    {m.statusStage === "transcribing" ? (
+                      <SoundwaveBars active size="md" />
+                    ) : (
+                      <SproutThinkingIcon size={26} />
+                    )}
+                    <span className="thinking-label">
+                      {m.statusText || t(lang, "stage_thinking")}
                     </span>
-                    <span>{m.statusText || "ఆలోచిస్తోంది..."}</span>
-                  </>
+                  </div>
                 ) : (
                   <>
-                    <div className="msg-content-row">
-                      <p>
-                        {showSyncedSentences
-                          ? (() => {
-                              const lastSent = m.sentences[m.sentences.length - 1];
-                              const lastIdx =
-                                lastSent && m.text ? m.text.lastIndexOf(lastSent.text) : -1;
-                              const endOffset = lastIdx >= 0 ? lastIdx + lastSent.text.length : -1;
-                              const remainder =
-                                endOffset >= 0 && endOffset < (m.text || "").length
-                                  ? m.text.slice(endOffset).trimStart()
-                                  : "";
-                              return (
-                                <>
-                                  {m.sentences.map((s, sIdx) => (
-                                    <React.Fragment key={s.seq}>
-                                      {sIdx > 0 ? " " : null}
-                                      <span
-                                        className={`sentence-span${
-                                          s.seq === activeSeq ? " active" : ""
-                                        }`}
-                                      >
-                                        {s.text}
-                                      </span>
-                                    </React.Fragment>
-                                  ))}
-                                  {remainder ? ` ${remainder}` : null}
-                                </>
-                              );
-                            })()
-                          : m.text}
-                        {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
-                      </p>
+                    <TopicBadges agents={m.agents} lang={lang} />
+
+                    <AnswerCards
+                      cards={m.cards}
+                      lang={lang}
+                      onRetakePhoto={onOpenCamera}
+                    />
+
+                    <p className="msg-answer-text">
+                      {m.text}
+                      {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
+                    </p>
+
+                    <div className="msg-action-row">
                       <button
                         type="button"
-                        className={`btn-speaker ${isPlaying ? "playing" : ""}`}
+                        className={`btn-listen-pill${isPlaying ? " playing" : ""}`}
                         onClick={() => onToggleSpeak?.(m)}
                         disabled={Boolean(m.streaming && !isPlaying)}
-                        aria-label={isPlaying ? "చదవడం ఆపండి" : "వినండి"}
+                        aria-label={isPlaying ? t(lang, "stop") : t(lang, "listen")}
                         aria-pressed={isPlaying}
-                        title={isPlaying ? "ఆపండి" : "వినండి"}
                       >
                         {isPlaying ? (
-                          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" />
-                            <path className="wave wave-1" d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                            <path className="wave wave-2" d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                          </svg>
+                          <SoundwaveBars active size="sm" />
                         ) : (
-                          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
                             <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
                             <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
                           </svg>
                         )}
+                        <span>{isPlaying ? t(lang, "stop") : t(lang, "listen")}</span>
                       </button>
                     </div>
+
+                    {isPlaying && <span className="playback-bar" aria-hidden="true" />}
+
                     {validSources.length > 0 && (
-                      <div className="msg-sources" aria-label="సమాచార మూలాలు">
-                        <span className="msg-sources-label">మూలాలు:</span>
-                        {validSources.map((src) => (
-                          <a
-                            key={src.href}
-                            href={src.href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`source-chip ${src.trusted ? "trusted" : "open"}`}
-                            title={src.title}
-                          >
-                            {src.trusted && (
+                      <div className="msg-sources" aria-label={t(lang, "sources")}>
+                        <span className="msg-sources-label">{t(lang, "sources")}</span>
+                        {validSources.map((src) =>
+                          src.local ? (
+                            <span
+                              key={src.key}
+                              className="source-chip trusted local"
+                              title={src.title}
+                            >
                               <svg
                                 viewBox="0 0 24 24"
                                 width="12"
                                 height="12"
                                 fill="none"
                                 stroke="currentColor"
-                                strokeWidth="2.6"
+                                strokeWidth="2.2"
                                 strokeLinecap="round"
                                 strokeLinejoin="round"
                                 aria-hidden="true"
                               >
-                                <polyline points="20 6 9 17 4 12" />
+                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                <polyline points="14 2 14 8 20 8" />
                               </svg>
-                            )}
-                            <span>{src.label}</span>
-                          </a>
-                        ))}
+                              <span>{src.label}</span>
+                            </span>
+                          ) : (
+                            <a
+                              key={src.key}
+                              href={src.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`source-chip ${src.trusted ? "trusted" : "open"}`}
+                              title={src.title}
+                            >
+                              {src.trusted && (
+                                <svg
+                                  viewBox="0 0 24 24"
+                                  width="12"
+                                  height="12"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2.6"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <polyline points="20 6 9 17 4 12" />
+                                </svg>
+                              )}
+                              <span>{src.label}</span>
+                            </a>
+                          )
+                        )}
                       </div>
                     )}
                   </>
@@ -192,18 +275,29 @@ export default function Chat({ messages, loading, playingId, activeSentence, onT
                 <p>{m.text}</p>
               )}
             </div>
+
+            {m.role === "assistant" &&
+              isLatestMessage &&
+              !m.streaming &&
+              m.cards?.followup && (
+                <FollowupChips
+                  followup={m.cards.followup}
+                  lang={lang}
+                  disabled={loading}
+                  onSelect={(val) => onPickPrompt?.(val)}
+                />
+              )}
           </div>
         );
       })}
+
       {loading && !hasStreamingBubble && (
         <div className="msg assistant">
           <div className="msg-bubble loading">
-            <span className="typing-dots" aria-hidden="true">
-              <span />
-              <span />
-              <span />
-            </span>
-            <span>ఆలోచిస్తోంది...</span>
+            <div className="thinking-row">
+              <SproutThinkingIcon size={26} />
+              <span className="thinking-label">{t(lang, "stage_thinking")}</span>
+            </div>
           </div>
         </div>
       )}

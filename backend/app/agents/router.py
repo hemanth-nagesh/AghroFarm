@@ -324,10 +324,22 @@ _FOLLOWUP_CUES = (
     "అక్కడ",
     "అదే",
     "దానికి",
+    "దాని",
+    "దీనికి",
+    "దీని",
+    "ఇక్కడ",
+    "అయితే",
     "ఆ ",
     "కూడా",
     "ఇంకా",
     "అలాగే",
+    "ಮತ್ತೆ",
+    "ಅಲ್ಲಿ",
+    "ಅದೇ",
+    "ಅದಕ್ಕೆ",
+    "ಇಲ್ಲಿ",
+    "ಇದಕ್ಕೆ",
+    "ಹಾಗಾದರೆ",
     "there",
     "that ",
     "same",
@@ -355,16 +367,27 @@ _PLACE_CUES = (
 
 _GREETING_WORDS = (
     "నమస్కారం",
+    "నమస్తే",
     "హలో",
     "హాయ్",
     "బాగున్నారా",
     "ఎలా ఉన్నారు",
+    "ధన్యవాదాలు",
+    "థాంక్స్",
     "ఏం చేయగలవు",
     "ఏమేం చేయగలవు",
+    "ನಮಸ್ಕಾರ",
+    "ನಮಸ್ತೆ",
+    "ಹಲೋ",
+    "ಹಾಯ್",
+    "ಹೇಗಿದ್ದೀರಾ",
+    "ಧನ್ಯವಾದ",
     "hello",
     "hi",
     "hey",
     "namaskaram",
+    "namaste",
+    "thanks",
     "how are you",
 )
 
@@ -374,6 +397,8 @@ def _can_skip_llm_router(
     rules_decision: dict[str, Any],
     profile: Optional[dict[str, Any]],
     has_photo: bool,
+    *,
+    has_history: bool = False,
 ) -> bool:
     """Return True only when deterministic rules are completely unambiguous (~1ms vs ~1s LLM)."""
     text = (transcript or "").strip()
@@ -389,7 +414,8 @@ def _can_skip_llm_router(
         return True
 
     # 2. Clear photo-only or single-intent weather using saved GPS without explicit place name
-    if intents == ["weather"] and not has_photo:
+    # (Skip fast-path when history exists so prior place/context isn't accidentally dropped.)
+    if intents == ["weather"] and not has_photo and not has_history:
         has_saved_loc = bool((profile or {}).get("lat") is not None and (profile or {}).get("lon") is not None)
         mentions_place = any(p in text_l for p in _PLACE_CUES)
         # Skip only for short, unambiguous local weather asks without specific weekday/date words
@@ -407,7 +433,8 @@ def _can_skip_llm_router(
         return True
 
     # 4. Clear web_research query (price / scheme / alert / medicine) — web agent rewrites query itself
-    if intents == ["web_research"] and not has_photo:
+    # (Skip fast-path when history exists so follow-up entities are resolved by LLM.)
+    if intents == ["web_research"] and not has_photo and not has_history:
         return True
 
     return False
@@ -428,7 +455,13 @@ async def router_node(state: KisanState) -> dict[str, Any]:
 
     settings = get_settings()
     eff_router_model = (getattr(settings, "GEMINI_ROUTER_MODEL", "") or settings.GEMINI_MODEL or "").strip()
-    skip_llm = _can_skip_llm_router(transcript, rules_decision, state.get("profile"), has_photo)
+    skip_llm = _can_skip_llm_router(
+        transcript,
+        rules_decision,
+        state.get("profile"),
+        has_photo,
+        has_history=bool(state.get("history")),
+    )
     if skip_llm and not decision["intents"]:
         decision["intents"] = ["general"]
         router_source = "rules_fastpath"
@@ -438,7 +471,7 @@ async def router_node(state: KisanState) -> dict[str, Any]:
         router_source = "gemini"
         model_used = eff_router_model
         now_ist = datetime.now(IST)
-        recent_history = (state.get("history") or [])[-3:]
+        recent_history = (state.get("history") or [])[-4:]
         history_block = ""
         if recent_history:
             lines = []
@@ -448,7 +481,12 @@ async def router_node(state: KisanState) -> dict[str, Any]:
                 if h or a:
                     lines.append(f"Human: {h}\nAI: {a}")
             if lines:
-                history_block = "Recent conversation (last turns, use for follow-ups):\n" + "\n---\n".join(lines) + "\n\n"
+                history_block = (
+                    "Recent conversation (use for follow-ups; carry forward implicit location_query, district, "
+                    "crop, stage, or commodity when the user asks a follow-up without changing them):\n"
+                    + "\n---\n".join(lines)
+                    + "\n\n"
+                )
         try:
             prompt = (
                 "You are the intent & slot router for Kisan Voice, a Telugu agricultural assistant.\n"

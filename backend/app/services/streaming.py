@@ -39,7 +39,7 @@ _TTS_CONCURRENCY = 1
 _global_tts_lock: Optional[asyncio.Semaphore] = None
 
 
-def _get_global_tts_semaphore() -> asyncio.Semaphore:
+def get_global_tts_semaphore() -> asyncio.Semaphore:
     global _global_tts_lock
     if _global_tts_lock is None:
         _global_tts_lock = asyncio.Semaphore(_TTS_CONCURRENCY)
@@ -143,7 +143,7 @@ async def _stream_sentences_and_tts(
     """Emit all text immediately and stream TTS strictly in sentence order (seq 0, 1, 2...)."""
     settings = get_settings()
     tts_enabled = bool(settings.GNANI_API_KEY and settings.GNANI_TTS_VOICE)
-    sem = _get_global_tts_semaphore()
+    sem = get_global_tts_semaphore()
 
     display_parts: list[str] = []
     speech_parts: list[str] = []
@@ -209,7 +209,7 @@ async def stream_kisan_response(
 
     event_q: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
     tts_job_q: asyncio.Queue[Optional[tuple[int, str]]] = asyncio.Queue()
-    sem = _get_global_tts_semaphore()
+    sem = get_global_tts_semaphore()
 
     final_result: dict[str, Any] = {
         "display_te": "",
